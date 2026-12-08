@@ -17,12 +17,12 @@ Requires a current stable Rust toolchain (edition 2024; the repository's `rust-t
 git clone https://github.com/pgvis/pgvis.git
 cd pgvis
 
-# Build release binary (includes Postgres + SQLite + MCP support)
-cargo build --release --bin pgvis
-
-# The binary is at ./target/release/pgvis
-./target/release/pgvis --version
+# Install the CLI with both database backends and MCP support
+cargo install --locked --path crates/pgvis-server
+pgvis --version
 ```
+
+Cargo installs the executable under `$CARGO_HOME/bin` (usually `~/.cargo/bin`). Add that directory to your PATH if your shell cannot find `pgvis`. To build only in the checkout, use `cargo build --release --bin pgvis` and run `./target/release/pgvis`.
 
 ### Feature flags
 
@@ -63,19 +63,6 @@ nix develop
 ```
 
 The flake provides a complete development environment with all system dependencies.
-
-## Docker (Coming Soon)
-
-:::caution[Not published yet]
-There is no published image yet. The command below shows the intended usage once one is available.
-:::
-
-```bash
-docker run -e PGVIS_DSN="postgres://host.docker.internal/mydb" \
-  -e PGVIS_ANON_ROLE="web_anon" \
-  -p 3000:3000 \
-  ghcr.io/pgvis/pgvis serve --bind 0.0.0.0:3000
-```
 
 ## Verifying Installation
 
@@ -178,6 +165,9 @@ pgvis auto-detects the backend from the connection string:
 ### PostgreSQL examples
 
 ```bash
+# With an existing web_anon role granted to the connection role
+export PGVIS_ANON_ROLE=web_anon
+
 # Pass credentials via PGVIS_DSN (avoid putting passwords on CLI argv)
 export PGVIS_DSN="postgres://user:password@localhost:5432/mydb"
 pgvis serve
@@ -210,5 +200,5 @@ SQLite tables live in the `main` schema, so pass `--schema main`: with the defau
 
 ## Next Steps
 
-- [Quick Start](/quickstart) — your first requests in 5 minutes
+- [Quick Start](/quickstart) — build and query a local book catalog
 - [Configuration Reference](/reference/configuration) — all environment variables, TOML fields, and defaults

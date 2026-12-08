@@ -1,313 +1,85 @@
 ---
 import Layout from "../layouts/Landing.astro";
-import engineDiagram from "../assets/engine-diagram.svg?raw";
-import engineDiagramVertical from "../assets/engine-diagram-vertical.svg?raw";
+import { Code } from "astro:components";
 
-const features = [
+const examples = [
   {
-    title: "MCP for AI agents",
-    body: "Every table and function becomes a typed Model Context Protocol tool — `list_*`, `create_*`, `update_*`, `delete_*`, `call_*` — with discovery resources like `pgvis://schemas`. No glue code. Works with Claude Desktop and any MCP client.",
-    icon: "mcp",
+    name: "REST", title: "Read a row over HTTP", lang: "sh" as const,
+    code: 'curl "http://localhost:3000/api/public/books?id=eq.1&select=title"\n\n# Response\n[{"title":"A Field Guide"}]',
+    href: "/guides/rest-api/", link: "REST API guide",
   },
   {
-    title: "PostgREST-compatible",
-    body: "Same query DSL, the same `Prefer` header semantics, the same `PGRST*` error codes. A flat routing mode lets existing PostgREST clients keep working unchanged.",
-    icon: "rest",
+    name: "MCP", title: "Call the generated list tool", lang: "json" as const,
+    code: JSON.stringify({ name: "public-list_books", arguments: { filters: { id: "eq.1" }, select: "title" } }, null, 2),
+    href: "/guides/mcp/", link: "MCP guide",
   },
   {
-    title: "OpenAPI 3.0",
-    body: "Generated from the same introspected schema as REST and MCP — always in sync by construction. Print it with `pgvis openapi`, or fetch it from the API root with `Accept: application/openapi+json`.",
-    icon: "openapi",
-  },
-  {
-    title: "Rust & embeddable",
-    body: "`pgvis-core` is I/O-free and depends on no driver. Backends implement a single `Backend` trait. Add a database API to any Rust app with the `pgvis-lib` `Builder`.",
-    icon: "rust",
-  },
-  {
-    title: "Safe by construction",
-    body: "Parameterized SQL only. Pre-body JWT verification (HS256/384/512, RS256, EdDSA) with required `exp`, `nbf`, `jwt_aud`, `jwt_iss`, `allowed_roles`, role switching, and Row-Level Security across REST, Pub/Sub, and Streamable HTTP `/mcp`. Fail-closed defaults in both CLI and `pgvis-lib`.",
-    icon: "shield",
-  },
-  {
-    title: "Fast on the hot path",
-    body: "BEGIN, role and claims, pre-request hook and query go out as one pipelined round trip. Table reads forward Postgres's JSON text without re-parsing. Optional in-memory response cache and health-checked, lag-aware read replicas; pool exhaustion returns 503.",
-    icon: "bolt",
-  },
-  {
-    title: "Live schema & pub/sub",
-    body: "The schema cache reloads on `NOTIFY pgrst, 'reload schema'` or `SIGUSR1` — REST, OpenAPI and MCP pick up DDL without a restart. Opt-in pub/sub on Postgres `LISTEN`/`NOTIFY`: subscribe over SSE, publish over REST or MCP, with optional per-caller channel authorization by a SQL function.",
-    icon: "live",
-  },
-  {
-    title: "Backend-agnostic",
-    body: "Postgres (including PostgreSQL 18 virtual generated columns and temporal keys) and SQLite today. Dialect capability flags drive feature gating — no core rewrite needed for a new backend.",
-    icon: "backend",
+    name: "OpenAPI", title: "Fetch the API description", lang: "sh" as const,
+    code: 'curl -H "Accept: application/openapi+json" \\\n  http://localhost:3000/api/\n\n# Path in the generated document\n# /api/public/books',
+    href: "/reference/openapi/", link: "OpenAPI reference",
   },
 ];
 ---
 
-<Layout
-  title="pgvis — Postgres to MCP, REST & OpenAPI from one Rust engine"
-  description="Point pgvis at your Postgres database. It introspects the schema and serves it three ways: typed MCP tools for LLM agents, a PostgREST-compatible REST API, and an OpenAPI 3.0 spec — from one I/O-free Rust engine."
->
-  <main>
-    <section class="hero">
-      <div class="container">
-        <a class="hero-badge" href="https://github.com/pgvis/pgvis" rel="noopener">
-          <span class="hero-badge-dot"></span>
-          Beta · active development · Postgres &amp; SQLite
-        </a>
-        <h1>
-          Turn Postgres into
-          <span class="gradient-text">MCP tools, a REST API &amp; OpenAPI</span>
-          — from one Rust engine
-        </h1>
-        <p class="subtitle">
-          Point pgvis at your Postgres database. It introspects the schema, reloads it live on
-          <code>NOTIFY pgrst</code>, and serves it three ways from a single pipeline: typed Model Context Protocol tools for LLM agents, a
-          PostgREST-compatible REST API, and an OpenAPI 3.0 document. One parser, one planner, one
-          SQL builder — behavior stays consistent by design.
-        </p>
-        <div class="cta-group">
-          <a href="/quickstart" class="btn btn-primary">
-            Quick start
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M5 12h14M13 5l7 7-7 7" />
-            </svg>
-          </a>
-          <a
-            href="https://github.com/pgvis/pgvis"
-            class="btn btn-secondary"
-            rel="noopener"
-            aria-label="pgvis source on GitHub"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.55v-1.93c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.51-1.47.11-3.07 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.21-1.49 3.18-1.18 3.18-1.18.62 1.6.23 2.78.11 3.07.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5z" />
-            </svg>
-            Star on GitHub
-          </a>
+<Layout title="pgvis — Database APIs and MCP tools" description="Expose PostgreSQL and SQLite through REST, typed MCP tools, and OpenAPI with an embeddable Rust engine.">
+  <main id="content">
+    <section class="hero-band">
+      <div class="container hero-grid">
+        <div>
+          <p class="kicker"><span class="rule"></span> Open-source database engine</p>
+          <h1>Your database,<br/><em>three interfaces.</em></h1>
+          <p class="lead">pgvis reads your schema and turns it into a REST API for applications, typed MCP tools for agents, and an OpenAPI document for both.</p>
+          <div class="actions"><a class="btn primary" href="/quickstart/">Start building</a><a class="btn secondary" href="/introduction/">Explore the docs</a></div>
         </div>
-
-        <div class="hero-meta">
-          <div class="hero-meta-item">
-            <span class="hero-meta-label">License</span>
-            <span class="hero-meta-value">Apache-2.0 OR MIT</span>
-          </div>
-          <div class="hero-meta-item">
-            <span class="hero-meta-label">Language</span>
-            <span class="hero-meta-value">Rust · Edition 2024</span>
-          </div>
-          <div class="hero-meta-item">
-            <span class="hero-meta-label">Protocol</span>
-            <span class="hero-meta-value">MCP · REST · OpenAPI</span>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="diagram">
-      <div class="container">
-        <figure class="engine-diagram-wrap">
-          <div class="engine-diagram-wide"><Fragment set:html={engineDiagram} /></div>
-          <div class="engine-diagram-tall"><Fragment set:html={engineDiagramVertical} /></div>
+        <figure class="schematic">
+          <figcaption>Schema introspection</figcaption>
+          <svg viewBox="0 0 480 240" role="img" aria-label="One database schema passes through pgvis to produce REST, MCP and OpenAPI.">
+            <defs>
+              <linearGradient id="face" x2="1" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#c9bfff"/><stop offset="1" stop-color="#7363fd"/></linearGradient>
+            </defs>
+            <g fill="none" stroke-linejoin="round">
+              <g stroke="#8882bb" stroke-width="2"><path d="M17 121h142"/><circle cx="18" cy="121" r="4" fill="#bab1ee"/></g>
+              <g stroke-width="2.5"><path d="M228 121 304 51h60" stroke="#58d9e9"/><path d="M228 121h136" stroke="#b29cff"/><path d="m228 121 76 70h60" stroke="#f599c4"/></g>
+              <path d="m143 50 35-17 86 78-34 21z" fill="#c2b6ff" stroke="#d9d3ff"/>
+              <path d="m143 50 87 82-87 77z" fill="url(#face)" stroke="#c9c1ff"/>
+              <path d="m143 209 87-77 34-21-86 82z" fill="#5241be" stroke="#a69afa"/>
+            </g>
+            <g font-family="ui-monospace,monospace" font-size="17"><text x="18" y="105" fill="#d0cde4">schema</text><text x="374" y="57" fill="#8ce9f1">REST</text><text x="374" y="127" fill="#cebcff">MCP</text><text x="374" y="197" fill="#ffc1df">OpenAPI</text></g>
+          </svg>
+          <div class="schematic-foot"><span>PostgreSQL / SQLite</span><span>pgvis-core</span></div>
         </figure>
       </div>
     </section>
-
-    <section class="features" id="features">
-      <div class="container">
-        <div class="section-header">
-          <span class="eyebrow">Features</span>
-          <h2>One pipeline. Three surfaces. Zero glue.</h2>
-        </div>
-        <div class="feature-grid">
-          {features.map((f) => (
-            <article class="feature">
-              <div class={`feature-icon icon-${f.icon}`}>
-                {f.icon === "mcp" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 2a4 4 0 0 0-4 4v1a4 4 0 0 0-4 4v1a4 4 0 0 0 4 4v1a4 4 0 0 0 4 4 4 4 0 0 0 4-4v-1a4 4 0 0 0 4-4v-1a4 4 0 0 0-4-4V6a4 4 0 0 0-4-4z" />
-                    <path d="M12 8v8M8 12h8" />
-                  </svg>
-                )}
-                {f.icon === "rest" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M4 7h16M4 12h16M4 17h10" />
-                    <circle cx="19" cy="17" r="2" />
-                  </svg>
-                )}
-                {f.icon === "openapi" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                    <path d="M14 2v6h6M9 13h6M9 17h4" />
-                  </svg>
-                )}
-                {f.icon === "rust" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9" />
-                    <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M5.6 18.4 18.4 5.6" />
-                  </svg>
-                )}
-                {f.icon === "shield" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    <path d="m9 12 2 2 4-4" />
-                  </svg>
-                )}
-                {f.icon === "bolt" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M13 2 4 14h7l-1 8 9-12h-7z" />
-                  </svg>
-                )}
-                {f.icon === "live" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M3 12h4l3-8 4 16 3-8h4" />
-                  </svg>
-                )}
-                {f.icon === "backend" && (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="6" rx="2" />
-                    <rect x="3" y="14" width="18" height="6" rx="2" />
-                    <path d="M7 7h.01M7 17h.01" />
-                  </svg>
-                )}
-              </div>
-              <h3>{f.title}</h3>
-              <p set:html={f.body.replace(/`([^`]+)`/g, "<code>$1</code>")} />
-            </article>
-          ))}
-        </div>
+    <section class="container section example-grid" aria-labelledby="example-heading">
+      <div>
+        <p class="kicker">Interface examples</p>
+        <h2 id="example-heading">One table in practice.</h2>
+        <p>Take a table called <code>public.books</code>. Use its columns in an HTTP filter, discover them through MCP, or look up its route in the generated spec.</p>
+        <a class="text-link" href="/quickstart/">Create the example database</a>
       </div>
+      <fieldset class="example-box">
+        <legend class="sr-only">Choose an interface example</legend>
+        {examples.map((item, i) => (
+          <Fragment>
+            <input class="example-radio sr-only" id={'show-' + i} type="radio" name="example" checked={i === 0} />
+            <label for={'show-' + i}>{item.name}</label>
+            <section class="example-panel" aria-label={item.title}>
+              <h3>{item.title}</h3>
+              <Code code={item.code} lang={item.lang} theme="github-dark" />
+              <a href={item.href}>{item.link}</a>
+            </section>
+          </Fragment>
+        ))}
+      </fieldset>
     </section>
-
-    <section class="code-example">
-      <div class="container">
-        <div class="section-header">
-          <span class="eyebrow">Get started</span>
-          <h2>Up and running in three commands</h2>
-        </div>
-        <div class="code-tabs">
-          <div class="code-block">
-            <div class="code-block-head">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 7h16M4 12h16M4 17h10" />
-              </svg>
-              <span>REST API</span>
-            </div>
-            <pre><code>{`# build the CLI
-cargo build --release --bin pgvis
-
-# point it at your database (binds 127.0.0.1:3000)
-export PGVIS_DSN="postgres://user@localhost/mydb"
-# local dev only: no JWT, every request runs as the DSN's role.
-# In production set PGVIS_JWT_SECRET and/or PGVIS_ANON_ROLE instead.
-./target/release/pgvis serve --insecure-no-auth
-
-# query
-curl "http://localhost:3000/api/public/users?select=id,name&active=eq.true"`}</code></pre>
-          </div>
-          <div class="code-block">
-            <div class="code-block-head">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 2a4 4 0 0 0-4 4v1a4 4 0 0 0-4 4v1a4 4 0 0 0 4 4v1a4 4 0 0 0 4 4 4 4 0 0 0 4-4v-1a4 4 0 0 0 4-4v-1a4 4 0 0 0-4-4V6a4 4 0 0 0-4-4z" />
-              </svg>
-              <span>MCP for Claude Desktop</span>
-            </div>
-            <pre><code>{`// claude_desktop_config.json
-{
-  "mcpServers": {
-    "pgvis": {
-      "command": "pgvis",
-      "args": [
-        "--dsn", "postgres://localhost/mydb",
-        "mcp"
-      ],
-      "env": { "PGVIS_ANON_ROLE": "web_anon" }
-    }
-  }
-}`}</code></pre>
-          </div>
-          <div class="code-block">
-            <div class="code-block-head">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9" />
-                <path d="M12 3v18M3 12h18" />
-              </svg>
-              <span>Embed in Rust</span>
-            </div>
-            <pre><code>{`use pgvis_lib::Builder;
-use pgvis_lib::pgvis_core::Config;
-
-let config = Config {
-    schemas: vec!["api".into()],
-    jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
-    anon_role: Some("web_anon".into()),
-    ..Default::default()
-};
-
-// REST + JWT-authenticated MCP-over-HTTP router
-let router = Builder::new(std::env::var("PGVIS_DSN")?)
-    .config(config)
-    .with_mcp_http()
-    .build()
-    .await?;`}</code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="why">
-      <div class="container">
-        <div class="section-header">
-          <span class="eyebrow">Why pgvis</span>
-          <h2>How it differs from PostgREST</h2>
-        </div>
-        <div class="why-grid">
-          <div class="why-card">
-            <h4>I/O-free, backend-agnostic core</h4>
-            <p>
-              <code>pgvis-core</code> does no I/O. Backends implement a single <code>Backend</code> trait
-              — Postgres and SQLite today — without touching the engine.
-            </p>
-          </div>
-          <div class="why-card">
-            <h4>First-class MCP surface</h4>
-            <p>
-              MCP is not a bolt-on. Tables and functions lower into typed MCP tools through the same
-              plan → SQL path REST uses, so the two surfaces can never disagree.
-            </p>
-          </div>
-          <div class="why-card">
-            <h4>A library, not just a server</h4>
-            <p>
-              The CLI is one consumer of <code>pgvis-lib</code>. Embed the same stack in any Rust
-              app with the <code>Builder</code> facade.
-            </p>
-          </div>
-          <div class="why-card">
-            <h4>Schema-in-URL routing</h4>
-            <p>
-              Routes default to <code>/{`{prefix}`}/{`{schema}`}/{`{table}`}</code> with a flat
-              PostgREST-compatible mode available via routing config for drop-in replacement.
-            </p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="cta-bottom">
-      <div class="container">
-        <h2>Open source. Apache-2.0 OR MIT.</h2>
-        <p>Contributions welcome — issues, PRs, and design feedback all land on GitHub.</p>
-        <div class="cta-group">
-          <a href="/introduction" class="btn btn-primary">Read the docs</a>
-          <a href="https://github.com/pgvis/pgvis" class="btn btn-secondary" rel="noopener">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.55v-1.93c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.51-1.47.11-3.07 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.21-1.49 3.18-1.18 3.18-1.18.62 1.6.23 2.78.11 3.07.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5z" />
-            </svg>
-            Star on GitHub
-          </a>
+    <section class="feature-band">
+      <div class="container section">
+        <p class="kicker">Working with pgvis</p>
+        <h2>From local file to service.</h2>
+        <div class="guide-grid">
+          <article><h3><a href="/installation/">Run the CLI</a></h3><p>Build with Cargo or Nix. Connect to PostgreSQL or start with a local SQLite file.</p></article>
+          <article><h3><a href="/guides/security/">Set access policies</a></h3><p>Use PostgreSQL grants and row-level policies to control what each request role can see.</p></article>
+          <article><h3><a href="/guides/embedding/">Embed in Rust</a></h3><p>Mount an axum router in your application using the same Builder as the standalone server.</p></article>
         </div>
       </div>
     </section>

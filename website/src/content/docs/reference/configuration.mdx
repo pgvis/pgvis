@@ -1,11 +1,15 @@
 ---
 title: Configuration
+tableOfContents:
+  maxHeadingLevel: 3
 description: Full configuration reference for pgvis.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-pgvis configuration is layered (later sources override earlier):
+For a first deployment, choose [schemas](#schema-selection), configure [authentication](#authentication), and set [query limits](#query-limits). For an existing service, look up the [environment variable](#environment-variables) or its corresponding [TOML field](#configuration-fields).
+
+Settings apply in this order, with later sources taking precedence.
 
 1. **Defaults** — sensible production defaults from `Config::default()`
 2. **TOML config file** — specified via `--config` flag or `PGVIS_CONFIG` env var
@@ -597,7 +601,7 @@ GET /api/users
 POST /api/rpc/search
 ```
 
-### PostgREST-compatible (drop-in replacement)
+### PostgREST-compatible flat routes
 
 ```toml
 [routing]

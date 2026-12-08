@@ -173,8 +173,7 @@ above are enforced in the plan layer
 `max-affected`, role/claims and `statement_timeout` flow through `ExecContext`
 into the backend's `execute`
 ([execute.rs](../crates/pgvis-postgres/src/execute.rs)); `return` and `count`
-shape the SQL and the response. MCP tool calls carry no `Prefer` header: they
-run with the defaults, as `anon_role`.
+shape the SQL and the response. MCP accepts supported preferences as tool arguments. Streamable HTTP passes verified caller roles and claims to the transaction. Stdio uses the configured anonymous role.
 
 
 ### JWT cryptography provider

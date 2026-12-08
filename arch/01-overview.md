@@ -117,7 +117,7 @@ Trace of `GET /api/public/users?select=id,name&age=gte.18&order=id.asc`:
 ### The MCP path
 
 `pgvis-mcp` performs steps 1–2 differently and steps 3–6 identically. A tool
-name like `public/list_users` is parsed into `(schema, verb, target)`; the verb
+name like `public-list_users` is parsed into `(schema, verb, target)`; the verb
 maps to a `RequestMethod` (`list`→GET, `create`→POST, `update`→PATCH,
 `delete`→DELETE, `call`→POST RPC); tool arguments become the same `ApiRequest`.
 From `plan_request` onward the two surfaces are the same code

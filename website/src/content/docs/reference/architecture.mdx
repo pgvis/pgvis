@@ -3,7 +3,7 @@ title: Architecture
 description: How pgvis is structured internally.
 ---
 
-pgvis is a seven-crate Rust workspace. All dependencies point inward to the I/O-free core — the engine is embeddable, testable, and backend-agnostic.
+A request enters through REST or MCP, becomes a plan in the I/O-free core, and runs on the selected backend. OpenAPI reads the schema cache directly. Follow the [request lifecycle](#request-lifecycle) or use the crate map below to find the implementation.
 
 ## Crate Map
 
@@ -66,16 +66,14 @@ flowchart TB
 
 ### MCP path
 
-An MCP tool call takes the same parse → plan → render → execute route, entering through the tool name instead of a URL. Over Streamable HTTP (`/mcp`), pre-body JWT middleware authenticates callers first and propagates their verified role and claims to `ExecContext` (enforcing PostgreSQL RLS), while `Host`/`Origin` validation and bounded session limits (`BoundedSessionManager`) protect the endpoint. Stdio runs as `anon_role`. Mutations executed via MCP invalidate the shared REST data cache, and each call is bounded by `statement_timeout_ms` plus one second.
+An MCP tool call takes the same parse → plan → render → execute route, entering through the tool name instead of a URL. Over Streamable HTTP (`/mcp`), pre-body JWT middleware authenticates callers first and propagates their verified role and claims to `ExecContext` (enforcing PostgreSQL RLS), while `Host`/`Origin` validation and bounded session limits (`BoundedSessionManager`) protect the endpoint. Stdio uses the configured `anon_role`, or the DSN role when authentication is unset. Mutations executed via MCP invalidate the shared REST data cache, and each call is bounded by `statement_timeout_ms` plus one second.
 
 ```mermaid
 flowchart TB
     call(["MCP tool call<br/>stdio or Streamable HTTP"]) --> name["<b>parse_tool_name</b><br/>schema, verb, target"]
     name --> args["<b>Arguments → ApiRequest</b><br/>same struct as REST"]
     args --> shared["<b>plan + render</b><br/>same as REST"]
-    shared --> anon{"anon allowed?"}
-    anon -->|no| refused(["PGRST302 tool error"])
-    anon -->|yes| exec["<b>Backend::execute</b><br/>as anon_role, bounded"]
+    shared --> exec["<b>Backend::execute</b><br/>with caller role and timeout"]
     exec --> result(["MCP tool result<br/>JSON content"])
 ```
 
@@ -313,7 +311,7 @@ Real networks gain more, since every saved round trip costs 0.3–1 ms. Bodies f
 4. **Hand-rolled SQL builder** — full control over output, no ORM abstraction cost.
 5. **Object-safe `Backend`** — `BoxFuture` return type enables `Arc<dyn Backend>`.
 6. **winnow parsers** — zero-allocation parser combinators for the query DSL.
-7. **PostgREST-compatible** — same DSL, same headers, same error codes. Drop-in replacement.
+7. **PostgREST-compatible** — supports PostgREST query syntax, preferences, and error shapes. See the [REST guide](/guides/rest-api/) for supported operations.
 
 For the detailed architecture documents, see the [`arch/`](https://github.com/pgvis/pgvis/tree/main/arch) directory:
 

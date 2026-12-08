@@ -1,0 +1,36 @@
+---
+title: OpenAPI
+description: Fetch or export the generated OpenAPI 3.0 document for your configured schemas.
+---
+
+pgvis generates an OpenAPI 3.0.3 document from the schema cache. Use it to look up exposed table and PostgreSQL function paths, HTTP methods, and operation IDs. The generator currently omits detailed request and response models and per-column query parameters. For the query grammar, see the [REST guide](/guides/rest-api/).
+
+## Fetch from a running service
+
+```sh
+curl -H 'Accept: application/openapi+json' http://127.0.0.1:3000/api/
+```
+
+Use the trailing slash at the configured API root. Without this media type, the default root returns schema discovery information. When the service requires a JWT, send the same bearer token you would use for a data request.
+
+For the PostgreSQL quick start, the document includes `/api/public/books` with the GET operation ID `public_list_books`. With SQLite and `main` selected, the path is `/api/main/books`.
+
+## Export from the CLI
+
+Set `PGVIS_DSN` to your database connection string. The CLI connects to the database, introspects it, prints JSON, and exits.
+
+```sh
+pgvis openapi > openapi.json
+```
+
+For the local SQLite example, explicitly select its schema.
+
+```sh
+PGVIS_SCHEMAS=main pgvis --dsn sqlite:./pgvis-demo.db openapi > openapi.json
+```
+
+## Control visibility
+
+By default the HTTP document describes the configured schemas. Database privileges still govern execution of each operation. The default document can include objects the current caller cannot query.
+
+With `openapi_mode = "Disabled"` the HTTP root returns 404. Per-role generation (`FollowPrivileges`) is reserved and returns 501 for a spec request. See the [configuration fields](/reference/configuration/#openapi) for title, server URL, and visibility settings.

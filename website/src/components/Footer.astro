@@ -1,43 +1,14 @@
 ---
 import Default from "@astrojs/starlight/components/Footer.astro";
 ---
-
 <Default><slot /></Default>
-
-<div class="pgvis-org-credit">
-  <a href="/vision">Vision &amp; roadmap</a>
-  <span class="sep">·</span>
-  <a href="https://github.com/pgvis/pgvis" rel="noopener">GitHub</a>
-</div>
-
+<nav class="project-links" aria-label="Project">
+  <a href="/">pgvis home</a>
+  <a href="/vision/">Roadmap</a>
+  <a href="/blog/">Blog</a>
+  <a href="https://github.com/pgvis/pgvis">GitHub</a>
+</nav>
 <style>
-  .pgvis-org-credit {
-    margin: 2rem auto 0;
-    padding: 1rem 0 0;
-    border-top: 1px solid var(--sl-color-gray-5);
-    text-align: center;
-    font-size: var(--sl-text-xs);
-    color: var(--sl-color-gray-3);
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 0.5rem;
-  }
-
-  .pgvis-org-credit a {
-    color: var(--sl-color-text);
-    font-weight: 600;
-    text-decoration: none;
-    border-bottom: 1px dashed var(--sl-color-gray-5);
-    transition: color 0.15s, border-color 0.15s;
-  }
-
-  .pgvis-org-credit a:hover {
-    color: var(--sl-color-accent-high);
-    border-bottom-color: currentColor;
-  }
-
-  .pgvis-org-credit .sep {
-    color: var(--sl-color-gray-4);
-  }
+  .project-links { display: flex; flex-wrap: wrap; gap: .4rem 1.1rem; margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--sl-color-gray-5); }
+  .project-links a { color: var(--sl-color-text); font-size: .9rem; text-underline-offset: .2em; }
 </style>

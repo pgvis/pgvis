@@ -5,7 +5,7 @@ description: Securing PostgreSQL, JWT authentication, DDoS limits, MCP, Pub/Sub,
 
 pgvis exposes your database schema directly over HTTP and MCP. By design, **your database roles, privileges, and Row-Level Security (RLS) policies are the primary security boundary**, while pgvis enforces authentication, safe SQL rendering, role isolation, and resource bounds in front of it.
 
-A misconfigured database role or missing RLS policy can expose every table in an exposed schema. Follow this checklist before exposing pgvis to untrusted users or AI agents.
+Start with a dedicated login role and narrow grants. After configuring access, test the same query as two request roles and verify which rows each can see. SQLite has no database roles or RLS.
 
 ## 1. PostgreSQL Role & Schema Isolation
 

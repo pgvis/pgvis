@@ -13,9 +13,7 @@ only to source code.
 
 ## What pgvis is, and how it differs from PostgREST
 
-pgvis follows PostgREST's request model closely (same query DSL, same `Prefer`
-semantics, same `PGRST*` error codes) so existing PostgREST clients work
-unchanged. It differs in three structural ways:
+pgvis implements PostgREST-style queries, preferences, and error codes. Its core has three distinguishing features.
 
 - **Backend-agnostic core.** All parsing, planning, and SQL building live in
   an I/O-free crate. Database drivers implement a single
@@ -24,8 +22,7 @@ unchanged. It differs in three structural ways:
   one `ApiRequest`, run the same planner, and render through the same SQL
   builder. The OpenAPI document is generated from the same `SchemaCache`.
 - **Schema in the URL.** Routes are `/{prefix}/{schema}/{table}` by default
-  (bookmarkable, proxy-safe), with a PostgREST-compatible header/flat mode for
-  drop-in replacement.
+  (bookmarkable, proxy-safe), with an optional flat mode that selects the schema by profile header.
 
 ## System context
 
@@ -116,7 +113,7 @@ Each subsystem section in these docs carries one of:
 | REST routing | `[Implemented]` | routes + planning + `Backend::execute`; JWT verification, `and`/`or` logic filters, cursor pagination; integration-tested against Postgres |
 | `pgvis-server` binary | `[Implemented]` | `serve` / `mcp` / `openapi` / `inspect` through `pgvis-lib`; figment layering (defaults → TOML → `PGVIS_*` env → CLI flags), strict config file |
 | OpenAPI generation | `[In progress]` | paths/operations emitted; schemas/parameters minimal |
-| MCP tools/resources | `[Implemented]` | stdio and Streamable HTTP; tool calls execute end-to-end through the backend as `anon_role` (no per-caller JWT yet) |
+| MCP tools/resources | `[Implemented]` | stdio uses the configured anonymous role. Streamable HTTP authenticates requests and propagates caller roles and claims. |
 | Data cache | `[Implemented]` | opt-in in-memory read cache; PK lookups cached by default, lists opt-in; keyed by role + claims + rendered query + table generation; per-table invalidation on writes, global on volatile RPC and schema reload, plus TTL. See [09-data-cache.md](09-data-cache.md) |
 | Pub/sub | `[Implemented]` | Postgres `LISTEN/NOTIFY` over REST SSE, MCP tools and an embedded hub; per-caller `authorize_function`. See [10-pubsub.md](10-pubsub.md) |
 | Metrics and health | `[Proposed]` | pgvis metrics via the `metrics` facade + typed snapshot API, sampled Postgres vital signs, `/pgvis/metrics`, `/pgvis/health`, `/pgvis/ready`. See [11-metrics.md](11-metrics.md) |

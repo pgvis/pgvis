@@ -3,13 +3,13 @@ title: Embedding in Rust
 description: Use pgvis as a library in your Rust application.
 ---
 
-pgvis is not just a standalone server — it's a library you can embed in any Rust application. The `pgvis-lib` crate provides a `Builder` that assembles the full stack in one call.
+Use `pgvis_lib::Builder` to serve REST from an axum application, attach MCP over HTTP, or create a standalone stdio server. The pgvis CLI uses the same Builder.
 
 ## Add the Dependency
 
 ```toml
 [dependencies]
-pgvis-lib = "0.1"
+pgvis-lib = { git = "https://github.com/pgvis/pgvis" }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 serde_json = "1"
@@ -104,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-MCP tool calls always run as `anon_role` — see the [MCP guide](/guides/mcp#authentication).
+For PostgreSQL stdio, configure a least-privilege `anon_role`. Streamable HTTP uses the verified caller identity. See the [MCP authentication guide](/guides/mcp/#authentication).
 
 ## SQLite Backend
 

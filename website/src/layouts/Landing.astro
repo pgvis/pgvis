@@ -3,6 +3,7 @@ export interface Props {
   title: string;
   description?: string;
   canonical?: string;
+  noindex?: boolean;
   ogImage?: string;
 }
 
@@ -10,12 +11,19 @@ const {
   title,
   description = "pgvis turns any Postgres database into MCP tools, a PostgREST-compatible REST API, and an OpenAPI 3.0 spec — from one I/O-free Rust engine.",
   canonical,
+  noindex = false,
   ogImage = "/og-image.png",
 } = Astro.props;
 
 const SITE_URL = "https://pgvis.io";
 const canonicalUrl = canonical ?? new URL(Astro.url.pathname, SITE_URL).toString();
 const absoluteOgImage = new URL(ogImage, SITE_URL).toString();
+const section = Astro.url.pathname.split("/")[1];
+const navigation = [
+  ["Documentation", "/introduction/", "introduction"],
+  ["Roadmap", "/vision/", "vision"],
+  ["Blog", "/blog/", "blog"],
+];
 const cfAnalyticsToken = import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN;
 
 const jsonLd = {
@@ -53,16 +61,16 @@ const jsonLd = {
       content="pgvis, PostgREST alternative, MCP server, Model Context Protocol, Postgres REST API, OpenAPI Postgres, Rust database API, embeddable database API, LLM database tools, AI agents Postgres"
     />
     <meta name="author" content="pgvis contributors" />
-    <meta name="robots" content="index, follow" />
+    <meta name="robots" content={noindex ? "noindex, follow" : "index, follow"} />
     <meta name="theme-color" content="#6366f1" />
-    <link rel="canonical" href={canonicalUrl} />
+    {!noindex && <link rel="canonical" href={canonicalUrl} />}
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="pgvis" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
-    <meta property="og:url" content={canonicalUrl} />
+    {!noindex && <meta property="og:url" content={canonicalUrl} />}
     <meta property="og:image" content={absoluteOgImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -83,7 +91,8 @@ const jsonLd = {
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/styles/landing.css" />
-    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    <slot name="head" />
+    <script is:inline type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
     {cfAnalyticsToken && (
       <script
         is:inline
@@ -94,71 +103,39 @@ const jsonLd = {
     )}
   </head>
   <body>
-    <header>
-      <nav>
-        <a href="/" class="logo" aria-label="pgvis home">
-          <img src="/mark-prism.svg" width="34" height="34" alt="" aria-hidden="true" />
-          <span class="wordmark" translate="no">pg<span class="vis">vis</span></span>
+    <a class="skip-link" href="#content">Skip to content</a>
+    <header class="masthead">
+      <nav class="container topbar" aria-label="Main">
+        <a class="logo" href="/" aria-label="pgvis home">
+          <img src="/mark-prism.svg" width="40" height="40" alt="" />
+          <span class="wordmark" translate="no">pg<span>vis</span></span>
         </a>
         <div class="nav-links">
-          <a href="/introduction">Docs</a>
-          <a href="/vision">Vision</a>
-          <a href="/blog">Blog</a>
-          <a
-            href="https://github.com/pgvis/pgvis"
-            class="nav-github"
-            aria-label="pgvis on GitHub"
-            rel="noopener"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path
-                d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.55v-1.93c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.51-1.47.11-3.07 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.21-1.49 3.18-1.18 3.18-1.18.62 1.6.23 2.78.11 3.07.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5z"
-              ></path>
-            </svg>
-            GitHub
-          </a>
+          {navigation.map(([label, href, key]) => (
+            <a href={href} aria-current={section === key ? (Astro.url.pathname === href ? "page" : "location") : undefined}>{label}</a>
+          ))}
+          <a class="repo" href="https://github.com/pgvis/pgvis">GitHub</a>
         </div>
       </nav>
     </header>
     <slot />
-    <footer>
+    <footer class="site-footer">
       <div class="container footer-grid">
-        <div class="footer-col">
-          <div class="footer-brand">
-            <img src="/mark-prism.svg" width="28" height="28" alt="" aria-hidden="true" />
-            <span class="wordmark" translate="no">pg<span class="vis">vis</span></span>
-          </div>
-          <p>Postgres → MCP, REST, OpenAPI — from one Rust engine.</p>
+        <div>
+          <a class="logo" href="/" aria-label="pgvis home">
+            <img src="/mark-prism.svg" width="34" height="34" alt="" />
+            <span class="wordmark" translate="no">pg<span>vis</span></span>
+          </a>
+          <p>Database APIs and agent tools, built in Rust.</p>
         </div>
-        <div class="footer-col">
-          <h4>Product</h4>
-          <a href="/introduction">Documentation</a>
-          <a href="/quickstart">Quick Start</a>
-          <a href="/reference/architecture">Architecture</a>
-        </div>
-        <div class="footer-col">
-          <h4>Community</h4>
-          <a href="https://github.com/pgvis/pgvis" rel="noopener">GitHub</a>
-          <a href="https://github.com/pgvis/pgvis/issues" rel="noopener">Issues</a>
-          <a href="/blog">Blog</a>
-        </div>
+        <nav aria-label="Resources">
+          <a href="/quickstart/">Quick start</a>
+          <a href="/reference/architecture/">Architecture</a>
+          <a href="/brand/">Brand assets</a>
+          <a href="https://github.com/pgvis/pgvis/issues">GitHub issues</a>
+        </nav>
       </div>
-      <div class="footer-bottom container">
-        <span>© {new Date().getFullYear()} pgvis contributors · Licensed under Apache-2.0 OR MIT</span>
-        <a
-          class="footer-github"
-          href="https://github.com/pgvis/pgvis"
-          aria-label="pgvis on GitHub"
-          rel="noopener"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path
-              d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.55v-1.93c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.51-1.47.11-3.07 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.21-1.49 3.18-1.18 3.18-1.18.62 1.6.23 2.78.11 3.07.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5z"
-            ></path>
-          </svg>
-          pgvis/pgvis
-        </a>
-      </div>
+      <div class="container credit">© {new Date().getFullYear()} pgvis contributors · Apache-2.0 OR MIT</div>
     </footer>
   </body>
 </html>

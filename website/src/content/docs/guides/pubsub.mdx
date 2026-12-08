@@ -3,13 +3,11 @@ title: Pub/Sub Messaging
 description: Real-time publish/subscribe messaging backed by Postgres LISTEN/NOTIFY.
 ---
 
-pgvis includes a general-purpose publish/subscribe system backed by Postgres `LISTEN/NOTIFY`. It works like Redis pub/sub — any client can publish messages to named channels, and any number of subscribers receive them in real time.
-
-Multiple pgvis instances connected to the same Postgres database automatically form a shared message bus without additional infrastructure.
+PostgreSQL delivers notifications to pgvis through `LISTEN/NOTIFY`. A client can subscribe over [Server-Sent Events](#subscribe-to-a-channel) and publish over [HTTP](#publish-to-a-channel) or [MCP](#mcp-tools-ai-agents). Instances connected to the same database can exchange messages. Delivery is live, with no replay for disconnected subscribers.
 
 ## Enabling Pub/Sub
 
-Pub/sub is **disabled by default**. Enable it via CLI flag or environment variable:
+Start with a PostgreSQL DSN and request role configured as in the [security guide](/guides/security/). Pub/sub is disabled by default. Enable it with either of these commands.
 
 ```bash
 # CLI

@@ -53,7 +53,7 @@ analytics-list_events  (non-default schema still prefixed)
 
 ## Transport: Stdio (Claude Desktop)
 
-Add to your Claude Desktop MCP configuration (`~/.config/claude/mcp.json`):
+In your MCP client’s server configuration, add a stdio entry. Use the absolute path to `pgvis` if the client starts with a different PATH.
 
 ```json
 {
@@ -67,7 +67,7 @@ Add to your Claude Desktop MCP configuration (`~/.config/claude/mcp.json`):
 }
 ```
 
-Every tool call runs as the `anon_role` — see [Authentication](#authentication) for why you should set one.
+With the configuration above, stdio calls run as `mcp_agent` — see [Authentication](#authentication) for why you should set one.
 
 ### Read-only mode
 
@@ -114,7 +114,7 @@ This omits all `create_`, `update_`, `delete_` and `call_` tools from the tool c
   "mcpServers": {
     "localdb": {
       "command": "pgvis",
-      "args": ["--dsn", "sqlite:./mydata.db", "mcp"]
+      "args": ["--dsn", "sqlite:/absolute/path/mydata.db", "mcp", "--schema", "main"]
     }
   }
 }
@@ -126,6 +126,7 @@ Run MCP alongside the REST API on the same port:
 
 ```bash
 export PGVIS_DSN="postgres://authenticator@localhost/mydb?sslmode=require"
+export PGVIS_JWT_ALGO=RS256
 export PGVIS_JWT_SECRET="$(cat /run/secrets/jwt_public_key.pem)"
 pgvis serve --mcp-http
 ```
@@ -286,7 +287,7 @@ These all return `PGRST100` parse errors as tool error results, so the agent can
 
 ## Execution Flow
 
-An agent first discovers the tools, then calls them. Each call is planned in-process and runs as one database transaction under the `anon_role`:
+An agent first discovers the tools, then calls them. The following sequence shows a stdio call on PostgreSQL. HTTP supplies the caller identity from request authentication.
 
 ```mermaid
 sequenceDiagram
@@ -312,10 +313,10 @@ Step by step:
 1. **Parse** — tool arguments are mapped to an `ApiRequest` (same as REST)
 2. **Plan** — validated against the schema cache, relationships resolved
 3. **Render** — parameterized SQL generated (dialect-aware)
-4. **Execute** — SQL runs against the database as the `anon_role` (see [Authentication](#authentication)) with statement timeout
+4. **Execute** — SQL runs against the database under the [transport’s caller identity](#authentication) with statement timeout
 5. **Return** — rows (or error) returned as MCP tool result content
 
-The MCP path uses the exact same pipeline as REST — behaviour never diverges. On Postgres the schema cache is reloaded on `NOTIFY pgrst, 'reload schema'`, so new tables and functions appear in the tool list without a restart.
+MCP and REST share the planner and SQL renderer. On Postgres the schema cache is reloaded on `NOTIFY pgrst, 'reload schema'`, so new tables and functions appear in the tool list without a restart.
 
 ## Preferences via Tool Arguments
 

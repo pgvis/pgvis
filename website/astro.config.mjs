@@ -28,6 +28,7 @@ export default defineConfig({
       },
     }),
     starlight({
+      disable404Route: true,
       title: "pgvis",
       description:
         "Turn any Postgres database into MCP tools, a PostgREST-compatible REST API, and an OpenAPI 3.0 spec — from one I/O-free Rust engine.",
@@ -39,27 +40,30 @@ export default defineConfig({
           href: "https://github.com/pgvis/pgvis",
         },
       ],
+      expressiveCode: { defaultProps: { wrap: true } },
+      tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 2 },
       sidebar: [
         {
-          label: "Getting Started",
+          label: "Get started",
           items: [
             { label: "Introduction", slug: "introduction" },
-            { label: "Quick Start", slug: "quickstart" },
+            { label: "Quick start", slug: "quickstart" },
             { label: "Installation", slug: "installation" },
           ],
         },
         {
-          label: "Guides",
-          autogenerate: { directory: "guides" },
+          label: "Use pgvis",
+          items: ["guides/rest-api", "guides/mcp", "reference/openapi", "guides/pubsub", "guides/embedding"],
         },
         {
-          label: "Reference",
-          autogenerate: { directory: "reference" },
+          label: "Deploy and operate",
+          items: ["guides/security", "reference/configuration", "reference/architecture"],
         },
       ],
       customCss: ["./src/styles/custom.css"],
       components: {
         Footer: "./src/components/Footer.astro",
+        MobileMenuToggle: "./src/components/MobileMenuToggle.astro",
         SiteTitle: "./src/components/SiteTitle.astro",
       },
       head: [
