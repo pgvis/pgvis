@@ -5,6 +5,18 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Verified caller identity attached to an MCP request (e.g. extracted by HTTP
+/// JWT middleware on Streamable HTTP `/mcp`).
+#[derive(Debug, Clone, Default)]
+pub struct McpCallerAuth {
+    /// Database role to `SET LOCAL ROLE` to (from JWT claim or `anon_role`).
+    pub role: Option<String>,
+    /// Verified JWT claims propagated as `request.jwt.claims`.
+    pub claims: Option<serde_json::Value>,
+    /// True when the caller presented a verified Bearer JWT.
+    pub authenticated: bool,
+}
+
 /// An MCP tool definition — describes a callable operation.
 ///
 /// Corresponds to MCP's `Tool` type in the protocol spec.
@@ -137,20 +149,44 @@ impl McpToolResult {
     }
 
     /// Convert a [`pgvis_core::error::Error`] into a structured MCP error
-    /// result, preserving the PGRST* code and any database-supplied details.
+    /// result using safe production redaction (`verbose = false`).
     pub fn from_core_error(err: &pgvis_core::error::Error) -> Self {
+        Self::from_core_error_with_verbosity(err, false)
+    }
+
+    /// Convert a [`pgvis_core::error::Error`] into a structured MCP error
+    /// result with configurable verbosity.
+    ///
+    /// When `verbose` is `false`, 5xx/internal/config/introspection messages
+    /// are redacted to safe generic strings and Postgres `Key (...)` /
+    /// `Failing row contains` constraint details are stripped.
+    pub fn from_core_error_with_verbosity(err: &pgvis_core::error::Error, verbose: bool) -> Self {
+        let is_5xx = err.http_status() >= 500;
+        if is_5xx {
+            tracing::error!(code = %err.code(), error = %err, "MCP tool call failed with 5xx");
+        }
         match err {
             pgvis_core::error::Error::Execution {
                 message,
                 db_code,
                 detail,
                 hint,
-            } => Self::error_structured(
-                db_code.as_deref().unwrap_or(err.code().as_str()),
-                message.clone(),
-                detail.clone(),
-                hint.clone(),
-            ),
+            } => {
+                let code = db_code.as_deref().unwrap_or(err.code().as_str());
+                if !verbose && is_5xx {
+                    Self::error_structured(code, "Database execution error", None, None)
+                } else {
+                    let safe_detail = if verbose {
+                        detail.clone()
+                    } else {
+                        detail
+                            .as_ref()
+                            .filter(|d| !is_row_value_leak_detail(d))
+                            .cloned()
+                    };
+                    Self::error_structured(code, message.clone(), safe_detail, hint.clone())
+                }
+            }
             pgvis_core::error::Error::Plan {
                 message,
                 detail,
@@ -170,6 +206,15 @@ impl McpToolResult {
                 detail.clone(),
                 None,
             ),
+            pgvis_core::error::Error::Introspection(_) if !verbose => {
+                Self::error_structured(err.code().as_str(), "Database introspection error", None, None)
+            }
+            pgvis_core::error::Error::Config(_) if !verbose => {
+                Self::error_structured(err.code().as_str(), "Server configuration error", None, None)
+            }
+            pgvis_core::error::Error::Internal(_) if !verbose => {
+                Self::error_structured(err.code().as_str(), "Internal server error", None, None)
+            }
             other => Self::error_structured(
                 other.code().as_str(),
                 other.to_string(),
@@ -178,4 +223,9 @@ impl McpToolResult {
             ),
         }
     }
+}
+
+fn is_row_value_leak_detail(detail: &str) -> bool {
+    let trimmed = detail.trim_start();
+    trimmed.starts_with("Key (") || trimmed.starts_with("Failing row contains")
 }

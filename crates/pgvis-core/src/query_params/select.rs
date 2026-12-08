@@ -195,15 +195,43 @@ fn aggregation(input: &mut &str) -> Result<AggregateFunction> {
 
 /// A `::cast` target type, e.g. `text`, `double precision`, `int[]`.
 ///
-/// Accepts exactly the characters the renderer emits, so a cast is never
-/// silently altered or dropped between parse and SQL. A blank type is rejected.
+/// Accepts conservative SQL type identifiers and rejects PostgreSQL catalog
+/// OID lookup types (`reg*`) and `xml` to prevent catalog probing or complex
+/// parser invocation via client-supplied casts.
 fn cast_type(input: &mut &str) -> Result<String> {
     take_while(1.., |c: char| {
         c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '[' | ']')
     })
     .map(|s: &str| s.trim().to_string())
-    .verify(|s: &String| !s.is_empty())
+    .verify(|s: &String| !s.is_empty() && s.len() <= 64 && is_safe_cast_type(s))
     .parse_next(input)
+}
+
+/// Reject PostgreSQL catalog lookup (`reg*`) and `xml` types in client casts.
+pub(crate) fn is_safe_cast_type(cast_type: &str) -> bool {
+    let base = cast_type
+        .trim()
+        .trim_end_matches("[]")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    !matches!(
+        base.as_str(),
+        "regclass"
+            | "regcollation"
+            | "regconfig"
+            | "regdictionary"
+            | "regnamespace"
+            | "regoper"
+            | "regoperator"
+            | "regproc"
+            | "regprocedure"
+            | "regrole"
+            | "regtype"
+            | "xml"
+    )
 }
 
 // ===========================================================================

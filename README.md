@@ -4,10 +4,11 @@
 PostgREST-compatible REST API and an OpenAPI 3.0 document — from one Rust
 engine.**
 
-> **Status:** `v0.1.0` · early development · **Postgres & SQLite** ·
-> MCP-over-SSE is on the [roadmap](#roadmap). REST, MCP, and OpenAPI work
-> today on both backends, and the build-from-source quick start below is
-> real and runnable.
+> **Status:** `v0.1.0` · active development · **Postgres 17/18 & SQLite** ·
+> REST, OpenAPI 3.0, Pub/Sub SSE, and MCP (both **stdio** and **Streamable HTTP**
+> with JWT authentication) ship today on `main`. See the
+> [Production Security & Hardening Guide](website/src/content/docs/guides/security.mdx)
+> before deploying.
 
 ---
 
@@ -66,14 +67,17 @@ The CLI is the source of truth for flags and subcommands
 ```text
 pgvis --dsn <DSN> [--config <FILE>] <COMMAND>
 
-  serve     Start the HTTP server (REST + optional MCP over Streamable HTTP)
-              --bind <ADDR>     default 127.0.0.1:3000 (env PGVIS_BIND)
-              --insecure-no-auth  start without jwt_secret/anon_role (local dev)
-              --schema <NAME>   repeatable / comma-sep  (env PGVIS_SCHEMAS)
-              --mcp-http        also serve MCP at /mcp
+  serve     Start the HTTP server (REST + optional MCP over Streamable HTTP + Pub/Sub)
+              --bind <ADDR>            default 127.0.0.1:3000 (env PGVIS_BIND)
+              --insecure-no-auth       start without jwt_secret/anon_role (local dev only)
+              --schema <NAME>          repeatable / comma-sep  (env PGVIS_SCHEMAS)
+              --mcp-http               also serve MCP at /mcp  (env PGVIS_MCP_HTTP)
+              --replica-dsn <DSN>      read replica DSNs       (env PGVIS_REPLICA_DSNS)
+              --cache-enabled          in-memory read cache    (env PGVIS_CACHE_ENABLED)
+              --pubsub-enabled         LISTEN/NOTIFY SSE       (env PGVIS_PUBSUB_ENABLED)
   mcp       Run an MCP server over stdio (for Claude Desktop / agents)
-              --schema <NAME>   repeatable / comma-sep  (env PGVIS_SCHEMAS)
-              --read-only       expose only read tools (no create/update/delete/RPC)
+              --schema <NAME>          repeatable / comma-sep  (env PGVIS_SCHEMAS)
+              --read-only              expose only read tools (no create/update/delete/RPC)
   openapi   Print the OpenAPI 3.0 document and exit
   inspect   Dump the introspected schema cache as JSON
 
@@ -101,11 +105,14 @@ clean exit, bounds every tool call by `statement_timeout_ms`, and returns
 errors as a structured JSON object (`code`/`message`/`details`/`hint`)
 matching the REST surface's PostgREST-compatible shape.
 
-Tools are generated per table/function — `list_<table>`, `create_<table>`,
-`update_<table>`, `delete_<table>`, `call_<function>` — and discovery
-resources (`pgvis://schemas`, `pgvis://{schema}/schema`) describe the
-available surface. Tool calls run the same plan → SQL path as REST. See
-[crates/pgvis-mcp/src/tools.rs](crates/pgvis-mcp/src/tools.rs).
+Tools are generated per table/function — e.g. `public-list_users`,
+`public-create_users`, `public-update_users`, `public-delete_users`,
+`public-call_search_items` (schema-prefixed with `-` by default to satisfy MCP's
+`[a-zA-Z0-9_-]` pattern; unprefixed when `routing.schema_in_path = false`) — and
+discovery resources (`pgvis://schemas`, `pgvis://{schema}/schema`,
+`pgvis://{schema}/{table}/columns`) describe the available surface. Over
+Streamable HTTP (`/mcp`), Bearer JWTs are verified before session creation and
+propagated to PostgreSQL RLS. See [crates/pgvis-mcp/src/tools.rs](crates/pgvis-mcp/src/tools.rs).
 
 ### REST — PostgREST-compatible query DSL
 
@@ -156,17 +163,27 @@ uses it too ([crates/pgvis-lib/src/lib.rs](crates/pgvis-lib/src/lib.rs)):
 
 ```rust
 use pgvis_lib::Builder;
+use pgvis_lib::pgvis_core::Config;
 
-// REST + MCP-over-HTTP router, ready for `axum::serve`
-let router = Builder::new("postgres://localhost/mydb")
-    .schemas(vec!["public"])
+// Configure auth before exposing HTTP routes (`Builder` fails closed without
+// `jwt_secret` or `anon_role` unless `.insecure_no_auth()` is called explicitly).
+let config = Config {
+    schemas: vec!["api".into()],
+    jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+    anon_role: Some("web_anon".into()),
+    ..Default::default()
+};
+
+// REST + JWT-authenticated MCP-over-HTTP router, ready for `axum::serve`
+let router = Builder::new(std::env::var("PGVIS_DSN")?)
+    .config(config)
     .with_mcp_http()
     .build()
     .await?;
 
-// Or a stdio MCP server
-let mcp = Builder::new("postgres://localhost/mydb")
-    .schemas(vec!["public"])
+// Or a stdio MCP server (pair with PGVIS_ANON_ROLE / read_only in production)
+let mcp = Builder::new(std::env::var("PGVIS_DSN")?)
+    .schemas(vec!["api"])
     .build_mcp_server()
     .await?;
 pgvis_lib::pgvis_mcp::serve_stdio(mcp).await?;
@@ -181,17 +198,23 @@ config keys map directly — see the table in that file). Most-used fields:
 | Field | Purpose | Default |
 |---|---|---|
 | `schemas` | Schemas exposed as routes / tools | `["public"]` |
-| `jwt_secret` / `jwt_algo` | JWT verification (symmetric or asymmetric) | none |
-| `jwt_aud` | Required JWT audience, when set | none |
-| `anon_role` | Role used for unauthenticated requests | none |
-| `aggregates_enabled` | Allow `sum()`/`avg()`/… in `select` | disabled |
-| `max_rows` | Server-side cap on returned rows | unlimited |
-| `routing.prefix` | URL prefix | `"api"` |
-| `routing.schema_in_path` | `/{prefix}/{schema}/{table}` vs flat | `true` |
+| `jwt_secret` / `jwt_algo` | JWT verification (32+ byte HMAC or PEM public key) | none |
+| `jwt_aud` / `jwt_iss` / `jwt_require_exp` | Required JWT audience, issuer, and expiration (`exp`) | none / none / `true` |
+| `anon_role` / `allowed_roles` | Unauthenticated role and optional JWT role allowlist | none / `[]` |
+| `read_only` | Reject mutations/volatile RPCs/publishes on REST, MCP, and Pub/Sub | `false` |
+| `aggregates_enabled` / `count_exact_enabled` | Allow `sum()`/`avg()`/… and `Prefer: count=exact` | `false` / `true` |
+| `max_rows` | Server-side cap on returned rows (`0` = unlimited) | `1000` |
+| `diagnostics_enabled` / `verbose_errors` | Opt-in `/pgvis/cache` and unredacted 5xx/detail errors | `false` / `false` |
+| `cors_allowed_origins` | Explicit CORS origin allowlist (disabled when empty) | `[]` |
+| `routing.prefix` / `routing.schema_in_path` | URL prefix and `/{prefix}/{schema}/{table}` vs flat | `"api"` / `true` |
+| `mcp.*` | Streamable HTTP `allowed_hosts`, `allowed_origins`, `max_sessions`, `session_idle_timeout_secs` | loopback / strict / `256` / `120s` |
 
 > Layering is defaults → TOML file (`--config` / `PGVIS_CONFIG`) → `PGVIS_*`
-> env vars (`__` for nested keys, e.g. `PGVIS_POOL__SIZE`) → CLI flags. The
-> config file is strict: an unknown key stops startup.
+> env vars (`__` for nested keys, e.g. `PGVIS_POOL__SIZE`) → CLI flags. Both
+> the config file **and** `PGVIS_*` environment variables are strict: unknown
+> keys stop startup. See the
+> [Production Security & Hardening Guide](website/src/content/docs/guides/security.mdx)
+> for deployment recommendations.
 
 Replica routing supports static DSNs and opt-in discovery of direct physical
 streaming standbys. See the [configuration reference](website/src/content/docs/reference/configuration.mdx)
@@ -246,10 +269,10 @@ The authoritative architecture reference lives in **[arch/](arch/README.md)**:
 
 | Milestone | Scope |
 |---|---|
-| 0.1 | REST + OpenAPI on Postgres & SQLite; MCP tools wired; execution on both backends |
-| **0.2** *(current)* | MCP over stdio hardened: stderr logging, graceful shutdown, EPIPE-tolerant, per-call deadline, structured PGRST errors, `--read-only` mode, `--schema`/env-overridable CLI |
-| 0.3 | MCP over SSE |
-| 1.0 | Stable embed API |
+| **0.1** *(shipped)* | REST + OpenAPI + MCP (stdio & Streamable HTTP) on Postgres 17/18 & SQLite; JWT auth + RLS across REST/Pub/Sub/MCP; in-memory data cache; lag-aware read replicas & standby discovery; `LISTEN`/`NOTIFY` Pub/Sub |
+| **0.2** *(current)* | Security & production hardening: fail-closed `Builder`, strict env/TOML validation, DDoS bounds, HMAC-SHA256 cache keying, MCP Origin/Host/session hardening |
+| **0.3** | Per-role OpenAPI (`FollowPrivileges`), Prometheus metrics & readiness probes |
+| **1.0** | Stable semver-pinned `pgvis-lib` embed API & first tagged release |
 
 ## License
 

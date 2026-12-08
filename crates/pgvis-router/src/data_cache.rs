@@ -27,21 +27,38 @@
 //! axum handler tasks. The underlying `svcache` uses `DashMap` on native targets.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use hmac::{Hmac, KeyInit, Mac};
 use pgvis_core::cache::QualifiedIdentifier;
 use pgvis_core::config::CacheConfig;
 use pgvis_core::plan::types::ReadPlan;
 use pgvis_core::query_params::types::Operator;
 use serde_json::Value;
+use sha2::Sha256;
 use svcache::{CacheKey, SvCache};
 
-// ---------------------------------------------------------------------------
-// CachedResponse — the value stored in the cache
-// ---------------------------------------------------------------------------
+type HmacSha256 = Hmac<Sha256>;
+
+/// Tracks the byte footprint of a [`CachedEntry`] in [`DataCache::total_bytes`].
+///
+/// Wrapped in `Arc` inside `CachedEntry` so cloning on cache hits does not
+/// double-count or prematurely release memory; bytes are returned when the last
+/// clone (the cache slot and any in-flight response clone) is dropped.
+#[derive(Debug)]
+struct ByteLease {
+    total_bytes: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for ByteLease {
+    fn drop(&mut self) {
+        self.total_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 /// A cached query response entry.
 ///
@@ -49,7 +66,7 @@ use svcache::{CacheKey, SvCache};
 /// primary ID; no slug is used.
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
-    /// The computed cache key (e.g., `"role:pk:public.users:9f3a7c1b40e2d5a8"`).
+    /// The computed cache key (e.g., `"r:web_user:pk:public.users:g0:<64-hex>"`).
     pub key: String,
     /// The JSON body (array or object), serialized: a cache hit is a
     /// refcount bump, not a deep clone of a `Value` tree.
@@ -58,6 +75,8 @@ pub struct CachedEntry {
     pub total_count: Option<i64>,
     /// Page total.
     pub page_total: Option<i64>,
+    /// Memory budget lease (released automatically on eviction/drop).
+    _lease: Option<Arc<ByteLease>>,
 }
 
 impl CacheKey for CachedEntry {
@@ -125,16 +144,22 @@ pub struct DataCache {
     store: SvCache<CachedEntry>,
     /// Whether list/collection queries are cacheable (not just PK lookups).
     cache_lists: bool,
+    /// Maximum size (bytes) of a single cached entry body.
+    max_entry_bytes: usize,
+    /// Maximum cumulative size (bytes) of cached bodies.
+    max_total_bytes: usize,
+    /// Current cumulative resident bytes held by live [`CachedEntry`] values.
+    total_bytes: Arc<AtomicUsize>,
     /// Per-table generation counters for scoped invalidation.
     /// A mutation on table T bumps its generation, making all existing entries
     /// for that table stale (their key no longer matches the current generation).
     table_generations: RwLock<HashMap<String, u64>>,
     /// Global generation counter — bumped by volatile RPCs that can affect anything.
     global_generation: AtomicU64,
-    /// Per-process random SipHash key for cache keys: the hashed inputs
-    /// include request data, so an unkeyed hash would let a caller craft a
-    /// collision with another caller's entry.
-    key_hasher: RandomState,
+    /// Per-process 256-bit random HMAC-SHA256 key for cache keys: the hashed
+    /// inputs include request data and JWT claims, so a 256-bit keyed MAC
+    /// prevents cross-tenant key collision attacks.
+    hmac_key: [u8; 32],
     /// `built_at` (ns) of the schema cache the stored entries were made
     /// against; see [`DataCache::sync_schema`].
     schema_stamp: AtomicU64,
@@ -142,6 +167,17 @@ pub struct DataCache {
     stat_hits: AtomicU64,
     stat_misses: AtomicU64,
     stat_invalidations: AtomicU64,
+}
+
+/// Generate 32 per-process random bytes from OS-seeded [`RandomState`] instances.
+fn random_hmac_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (i, chunk) in key.chunks_exact_mut(8).enumerate() {
+        let state = RandomState::new();
+        let word = state.hash_one(i as u64);
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    key
 }
 
 impl DataCache {
@@ -155,9 +191,12 @@ impl DataCache {
         Self {
             store,
             cache_lists: config.cache_lists,
+            max_entry_bytes: config.max_entry_bytes,
+            max_total_bytes: config.max_total_bytes,
+            total_bytes: Arc::new(AtomicUsize::new(0)),
             table_generations: RwLock::new(HashMap::new()),
             global_generation: AtomicU64::new(0),
-            key_hasher: RandomState::new(),
+            hmac_key: random_hmac_key(),
             schema_stamp: AtomicU64::new(0),
             stat_hits: AtomicU64::new(0),
             stat_misses: AtomicU64::new(0),
@@ -222,8 +261,10 @@ impl DataCache {
         role: Option<&str>,
         claims: Option<&Value>,
     ) -> Option<String> {
-        // Don't cache queries with embeds
-        if !plan.embeds.is_empty() {
+        // Don't cache queries with embeds (cross-table invalidation) or views
+        // (views join or project underlying tables that mutations on those base
+        // tables do not invalidate against the view name).
+        if !plan.embeds.is_empty() || plan.table_info.is_view {
             return None;
         }
 
@@ -234,26 +275,46 @@ impl DataCache {
             return None;
         }
 
-        let role_prefix = role.unwrap_or("anon");
+        // Distinguish `role: None` (connection default role) from `Some("anon")`
+        // so an unauthenticated DSN-role read never aliases a role named "anon".
+        let role_prefix = match role {
+            Some(r) => format!("r:{r}"),
+            None => "default".to_string(),
+        };
         let table_id = format!("{}.{}", plan.target.schema, plan.target.name);
         let label = if is_pk { "pk" } else { "list" };
 
         // Include the table generation in the key so mutations auto-invalidate.
         let generation = self.table_generation(&table_id);
 
-        // Hash the security context (claims) + the executed query (sql + params).
-        // Uses a streaming hash of the Value tree to avoid allocating a String.
-        let mut hasher = self.key_hasher.build_hasher();
-        if let Some(claims) = claims {
-            hash_json_value(claims, &mut hasher);
+        // Domain-separated 256-bit HMAC-SHA256 over (role, claims, sql, params).
+        let mut mac =
+            HmacSha256::new_from_slice(&self.hmac_key).expect("HMAC accepts 32-byte key");
+        match role {
+            Some(r) => {
+                mac.update(&[1u8]);
+                mac_update_str(&mut mac, r);
+            }
+            None => mac.update(&[0u8]),
         }
-        sql.hash(&mut hasher);
+        match claims {
+            Some(c) => {
+                mac.update(&[1u8]);
+                mac_update_json(&mut mac, c);
+            }
+            None => mac.update(&[0u8]),
+        }
+        mac_update_str(&mut mac, sql);
+        mac.update(&(params.len() as u64).to_le_bytes());
         for p in params {
-            hash_json_value(p, &mut hasher);
+            mac_update_json(&mut mac, p);
         }
-        let hash = hasher.finish();
+        let tag = mac.finalize().into_bytes();
+        let hex_tag = encode_hex(&tag);
 
-        Some(format!("{role_prefix}:{label}:{table_id}:g{generation}:{hash:016x}"))
+        Some(format!(
+            "{role_prefix}:{label}:{table_id}:g{generation}:{hex_tag}"
+        ))
     }
 
     /// Attempt to retrieve a cached entry by key. Tracks hit/miss stats.
@@ -267,28 +328,73 @@ impl DataCache {
         result
     }
 
-    /// Store a response in the cache under the given key.
-    pub fn store(&self, key: &str, body: bytes::Bytes, total_count: Option<i64>, page_total: Option<i64>) {
+    /// Store a response in the cache under the given key, respecting
+    /// `max_entry_bytes` and `max_total_bytes` memory caps.
+    pub fn store(
+        &self,
+        key: &str,
+        body: bytes::Bytes,
+        total_count: Option<i64>,
+        page_total: Option<i64>,
+    ) {
+        let size = body.len();
+        if self.max_entry_bytes > 0 && size > self.max_entry_bytes {
+            return;
+        }
+
+        let lease = if self.max_total_bytes > 0 {
+            let max_total = self.max_total_bytes;
+            let reserved = self
+                .total_bytes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.checked_add(size)?;
+                    (next <= max_total).then_some(next)
+                })
+                .is_ok();
+            if !reserved {
+                return;
+            }
+            Some(Arc::new(ByteLease {
+                total_bytes: Arc::clone(&self.total_bytes),
+                bytes: size,
+            }))
+        } else {
+            None
+        };
+
         let entry = CachedEntry {
             key: key.to_string(),
             body,
             total_count,
             page_total,
+            _lease: lease,
         };
 
         self.store.insert(entry);
     }
 
+    /// Current cumulative bytes tracked across live cached entries.
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
     /// Invalidate every entry when the schema cache has been rebuilt (after
-    /// DDL, a cached response may no longer match the table). Called with the
-    /// current schema's `built_at` before each lookup; one atomic swap when
-    /// nothing changed.
-    pub fn sync_schema(&self, built_at: Option<std::time::SystemTime>) {
+    /// DDL, a cached response may no longer match the table). Monotonic:
+    /// an in-flight request holding an older schema snapshot will not roll
+    /// back `schema_stamp` or trigger spurious invalidations, and returns
+    /// `false` so the caller skips cache lookup/store for the stale snapshot.
+    pub fn sync_schema(&self, built_at: Option<std::time::SystemTime>) -> bool {
         let stamp = built_at
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos() as u64);
-        if self.schema_stamp.swap(stamp, Ordering::Relaxed) != stamp {
-            self.invalidate_all();
+        let prev = self.schema_stamp.fetch_max(stamp, Ordering::AcqRel);
+        if stamp > prev {
+            if prev != 0 {
+                self.invalidate_all();
+            }
+            true
+        } else {
+            stamp == prev
         }
     }
 
@@ -337,6 +443,7 @@ impl DataCache {
         pk_cols.iter().all(|pk_col| {
             plan.filters.iter().any(|f| {
                 f.column == *pk_col
+                    && f.json_path.is_empty()
                     && matches!(f.operator, Operator::Eq)
                     && !f.negated
                     && matches!(
@@ -348,44 +455,57 @@ impl DataCache {
     }
 }
 
-/// Hash a `serde_json::Value` into a `Hasher` without allocating a String.
+/// Feed a length-prefixed string into the HMAC to prevent boundary collisions.
+fn mac_update_str(mac: &mut HmacSha256, s: &str) {
+    mac.update(&(s.len() as u64).to_le_bytes());
+    mac.update(s.as_bytes());
+}
+
+/// Canonically feed a `serde_json::Value` into the HMAC.
 ///
-/// Walks the value tree and hashes type tags + content directly, avoiding
-/// the `value.to_string()` allocation that was previously in the hot path.
-fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
+/// Object keys are sorted before hashing so identical JSON objects with
+/// different key orderings produce identical MACs, and every compound value
+/// is tagged and length-prefixed.
+fn mac_update_json(mac: &mut HmacSha256, value: &Value) {
     match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
+        Value::Null => mac.update(&[0u8]),
+        Value::Bool(b) => mac.update(&[1u8, u8::from(*b)]),
         Value::Number(n) => {
-            2u8.hash(hasher);
-            // Number's bit representation via to_string is the simplest way
-            // to get consistent hashing (handles i64/u64/f64 variants).
-            // This allocates, but numbers in claims are rare and small.
-            n.to_string().hash(hasher);
+            mac.update(&[2u8]);
+            mac_update_str(mac, &n.to_string());
         }
         Value::String(s) => {
-            3u8.hash(hasher);
-            s.hash(hasher);
+            mac.update(&[3u8]);
+            mac_update_str(mac, s);
         }
         Value::Array(arr) => {
-            4u8.hash(hasher);
-            arr.len().hash(hasher);
+            mac.update(&[4u8]);
+            mac.update(&(arr.len() as u64).to_le_bytes());
             for item in arr {
-                hash_json_value(item, hasher);
+                mac_update_json(mac, item);
             }
         }
         Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            for (k, v) in map {
-                k.hash(hasher);
-                hash_json_value(v, hasher);
+            mac.update(&[5u8]);
+            mac.update(&(map.len() as u64).to_le_bytes());
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            for k in keys {
+                mac_update_str(mac, k);
+                mac_update_json(mac, &map[k]);
             }
         }
     }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +528,7 @@ mod tests {
             ttl_seconds: 60,
             max_entries: 1000,
             cache_lists: false,
+            ..Default::default()
         }
     }
 
@@ -490,7 +611,7 @@ mod tests {
 
         let key = cache.compute_key(&plan, sql, &params, Some("web_user"), None);
         let key = key.expect("PK lookup should be cacheable");
-        assert!(key.starts_with("web_user:pk:public.users:"), "got {key}");
+        assert!(key.starts_with("r:web_user:pk:public.users:"), "got {key}");
     }
 
     #[test]
@@ -500,9 +621,16 @@ mod tests {
         let sql = "SELECT * FROM public.users WHERE id = $1";
         let params = vec![serde_json::json!("42")];
 
-        let key = cache.compute_key(&plan, sql, &params, None, None);
-        let key = key.expect("PK lookup should be cacheable");
-        assert!(key.starts_with("anon:pk:public.users:"), "got {key}");
+        let key_none = cache
+            .compute_key(&plan, sql, &params, None, None)
+            .expect("PK lookup should be cacheable");
+        assert!(key_none.starts_with("default:pk:public.users:"), "got {key_none}");
+
+        let key_anon = cache
+            .compute_key(&plan, sql, &params, Some("anon"), None)
+            .expect("PK lookup should be cacheable");
+        assert!(key_anon.starts_with("r:anon:pk:public.users:"), "got {key_anon}");
+        assert_ne!(key_none, key_anon, "None role must not collide with role 'anon'");
     }
 
     #[test]
@@ -569,7 +697,58 @@ mod tests {
 
         let key = cache.compute_key(&plan, sql, &params, Some("web_user"), None);
         assert!(key.is_some());
-        assert!(key.unwrap().starts_with("web_user:list:public.users:"));
+        assert!(key.unwrap().starts_with("r:web_user:list:public.users:"));
+    }
+
+    #[test]
+    fn test_views_not_cached() {
+        let config = CacheConfig {
+            cache_lists: true,
+            ..make_config()
+        };
+        let cache = DataCache::new(&config);
+        let mut plan = make_pk_read_plan();
+        plan.table_info.is_view = true;
+        assert_eq!(cache.compute_key(&plan, "SELECT 1", &[], None, None), None);
+    }
+
+    #[test]
+    fn test_byte_budget_enforced() {
+        let config = CacheConfig {
+            max_entry_bytes: 16,
+            max_total_bytes: 24,
+            ..make_config()
+        };
+        let cache = DataCache::new(&config);
+        // Exceeds max_entry_bytes (16) -> skipped.
+        cache.store("k_big", bytes::Bytes::from(vec![b'x'; 17]), None, None);
+        assert!(cache.get("k_big").is_none());
+
+        // Fits (15 <= 16 and 15 <= 24).
+        cache.store("k1", bytes::Bytes::from(vec![b'a'; 15]), None, None);
+        assert!(cache.get("k1").is_some());
+
+        // Would exceed max_total_bytes (15 + 15 > 24) -> skipped.
+        cache.store("k2", bytes::Bytes::from(vec![b'b'; 15]), None, None);
+        assert!(cache.get("k2").is_none());
+    }
+
+    #[test]
+    fn test_sync_schema_is_monotonic() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let cache = DataCache::new(&make_config());
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(200);
+        assert!(cache.sync_schema(Some(t1)));
+        assert_eq!(cache.stats().invalidations, 0);
+        assert!(cache.sync_schema(Some(t2)));
+        assert_eq!(cache.stats().invalidations, 1);
+        // Stale snapshot t1 must NOT roll back stamp or trigger invalidation.
+        assert!(!cache.sync_schema(Some(t1)));
+        assert_eq!(cache.stats().invalidations, 1);
+        // Current snapshot t2 remains valid.
+        assert!(cache.sync_schema(Some(t2)));
+        assert_eq!(cache.stats().invalidations, 1);
     }
 
     #[test]

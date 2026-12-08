@@ -6,11 +6,18 @@
 //! # Simple: Get a Router
 //!
 //! ```rust,no_run
+//! use pgvis_core::Config;
 //! use pgvis_lib::Builder;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let router = Builder::new("postgres://localhost/mydb")
-//!     .schemas(vec!["public"])
+//! let mut config = Config {
+//!     schemas: vec!["api".into()],
+//!     jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+//!     anon_role: Some("web_anon".into()),
+//!     ..Default::default()
+//! };
+//! let router = Builder::new(std::env::var("PGVIS_DSN")?)
+//!     .config(config)
 //!     .build()
 //!     .await?;
 //! // Mount `router` into your axum app or serve directly
@@ -18,13 +25,15 @@
 //! # }
 //! ```
 //!
-//! # SQLite Support
+//! # SQLite Support (local development)
 //!
 //! ```rust,no_run
 //! use pgvis_lib::Builder;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! // Explicit opt-in required when serving without JWT or anon_role
 //! let router = Builder::new("sqlite:./mydb.sqlite3")
+//!     .insecure_no_auth()
 //!     .build()
 //!     .await?;
 //! # Ok(())
@@ -34,11 +43,18 @@
 //! # Advanced: Access Internal Components
 //!
 //! ```rust,no_run
+//! use pgvis_core::Config;
 //! use pgvis_lib::Builder;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let components = Builder::new("postgres://localhost/mydb")
-//!     .schemas(vec!["public"])
+//! let config = Config {
+//!     schemas: vec!["api".into()],
+//!     jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+//!     anon_role: Some("web_anon".into()),
+//!     ..Default::default()
+//! };
+//! let components = Builder::new(std::env::var("PGVIS_DSN")?)
+//!     .config(config)
 //!     .build_components()
 //!     .await?;
 //!
@@ -46,8 +62,8 @@
 //! let cache = components.cache.load();
 //! println!("Found {} tables", cache.tables.len());
 //!
-//! // Serve the router
-//! let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+//! // Bind loopback by default; place behind a TLS reverse proxy in production.
+//! let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
 //! axum::serve(listener, components.router).await?;
 //! # Ok(())
 //! # }
@@ -56,15 +72,21 @@
 //! # REST + MCP (Streamable HTTP)
 //!
 //! ```rust,no_run
+//! use pgvis_core::Config;
 //! use pgvis_lib::Builder;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let router = Builder::new("postgres://localhost/mydb")
-//!     .schemas(vec!["public"])
+//! let config = Config {
+//!     schemas: vec!["api".into()],
+//!     jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+//!     ..Default::default()
+//! };
+//! let router = Builder::new(std::env::var("PGVIS_DSN")?)
+//!     .config(config)
 //!     .with_mcp_http()
 //!     .build()
 //!     .await?;
-//! // Serves both REST API and MCP at /mcp
+//! // Serves both REST API and JWT-authenticated MCP at /mcp
 //! # Ok(())
 //! # }
 //! ```
@@ -94,6 +116,7 @@ use pgvis_core::Config;
 use pgvis_core::backend::{Backend, IntrospectConfig};
 use pgvis_core::cache::SchemaCache;
 use pgvis_core::dialect::Dialect;
+use tokio_util::sync::CancellationToken;
 
 // Re-export key types for convenience
 pub use pgvis_core;
@@ -188,6 +211,8 @@ pub struct Builder {
     dsn: String,
     config: Option<Config>,
     schemas: Option<Vec<String>>,
+    insecure_no_auth: bool,
+    shutdown: Option<CancellationToken>,
     #[cfg(feature = "mcp")]
     mcp_http: bool,
 }
@@ -205,9 +230,34 @@ impl Builder {
             dsn: dsn.into(),
             config: None,
             schemas: None,
+            insecure_no_auth: false,
+            shutdown: None,
             #[cfg(feature = "mcp")]
             mcp_http: false,
         }
+    }
+
+    /// Explicitly opt in to serving HTTP routes without `jwt_secret` or
+    /// `anon_role`.
+    ///
+    /// Without this opt-in, [`build()`](Self::build) and
+    /// [`build_components()`](Self::build_components) fail closed when neither
+    /// `jwt_secret` nor `anon_role` is configured, preventing accidental
+    /// deployments where every HTTP request executes as the DSN's connection
+    /// role (often a table owner that bypasses RLS).
+    ///
+    /// Only enable this for local development, tests, or when an outer
+    /// application router enforces authentication before delegating to pgvis.
+    pub fn insecure_no_auth(mut self) -> Self {
+        self.insecure_no_auth = true;
+        self
+    }
+
+    /// Attach a graceful-shutdown [`CancellationToken`] shared with pub/sub
+    /// SSE streams and MCP Streamable HTTP sessions.
+    pub fn with_shutdown(mut self, token: CancellationToken) -> Self {
+        self.shutdown = Some(token);
+        self
     }
 
     /// Set a full configuration object.
@@ -238,14 +288,24 @@ impl Builder {
     /// Build all components: backend, cache, config, dialect, and router.
     ///
     /// Returns a [`Components`] struct giving access to all internal pieces.
-    /// Use this when you need the cache or backend for subcommands (inspect, openapi, mcp stdio).
     ///
     /// # Errors
-    /// Returns an error if the database connection or introspection fails.
+    /// Returns an error if neither `jwt_secret` nor `anon_role` is configured
+    /// (unless [`insecure_no_auth()`](Self::insecure_no_auth) was called), or
+    /// if the database connection or introspection fails.
     pub async fn build_components(self) -> Result<Components, pgvis_core::error::Error> {
         let config = Arc::new(self.resolve_config());
+        if config.jwt_secret.is_none() && config.anon_role.is_none() && !self.insecure_no_auth {
+            return Err(pgvis_core::error::Error::Config(
+                "refusing to build HTTP router without auth: configure `jwt_secret` and/or \
+                 `anon_role`, or explicitly opt in with `Builder::insecure_no_auth()`"
+                    .into(),
+            ));
+        }
+
         let db_kind = detect_db_kind(&self.dsn);
         let backend = self.build_backend(&config).await?;
+        let shutdown = self.shutdown.clone().unwrap_or_default();
 
         let introspect_config = IntrospectConfig {
             schemas: config.schemas.clone(),
@@ -257,13 +317,18 @@ impl Builder {
         let dialect = Arc::new(backend.dialect().clone());
         let reloader = SchemaReloader::spawn(backend.clone(), cache.clone(), introspect_config);
 
-        // Build REST router
-        let mut app = pgvis_router::build_app(
+        // Assemble shared AppState once so REST and MCP share the same data cache.
+        let app_state = pgvis_router::AppState::new(
             cache.clone(),
             config.clone(),
             dialect.clone(),
             backend.clone(),
         );
+        #[cfg(feature = "mcp")]
+        let shared_data_cache = app_state.data_cache.clone();
+
+        // Build REST router
+        let mut app = pgvis_router::build_router(app_state);
 
         // Build pub/sub hub (Postgres only, when enabled)
         #[cfg(feature = "mcp")]
@@ -279,7 +344,12 @@ impl Builder {
                     pubsub_backend = Some(pg_pubsub.clone());
                 }
 
-                let hub = pgvis_router::PubSubHub::new(pg_pubsub, config.pubsub.clone()).await?;
+                let hub = pgvis_router::PubSubHub::new_with_shutdown(
+                    pg_pubsub,
+                    config.pubsub.clone(),
+                    shutdown.clone(),
+                )
+                .await?;
 
                 // Mount pub/sub router (config threads JWT settings for auth;
                 // the backend authorizes and publishes as the caller's role)
@@ -298,7 +368,9 @@ impl Builder {
             None
         };
 
-        // Optionally merge MCP Streamable HTTP service
+        // Optionally merge MCP Streamable HTTP service, wrapped in the same
+        // pre-body JWT middleware as REST and pub/sub so verified caller roles
+        // and claims flow into MCP tool execution and RLS.
         #[cfg(feature = "mcp")]
         if self.mcp_http {
             let mut mcp_server = pgvis_mcp::McpServer::new(
@@ -310,8 +382,28 @@ impl Builder {
             if let Some(ps) = pubsub_backend {
                 mcp_server = mcp_server.with_pubsub(ps);
             }
-            let mcp_service = pgvis_mcp::streamable_http_service(mcp_server);
-            app = app.route_service("/mcp", mcp_service);
+            if let Some(dc) = shared_data_cache {
+                mcp_server = mcp_server.with_cache_invalidator(Arc::new(DataCacheInvalidator(dc)));
+            }
+            let mcp_service = pgvis_mcp::streamable_http_service_with_config(
+                mcp_server,
+                &config.mcp,
+                shutdown.clone(),
+            );
+            let mcp_auth_state = pgvis_router::jwt_middleware_state(config.clone());
+            let mcp_router = axum::Router::new()
+                .route_service("/mcp", mcp_service)
+                .route_layer(axum::middleware::from_fn(bridge_auth_to_mcp))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    mcp_auth_state,
+                    pgvis_router::jwt_config_auth_middleware,
+                ));
+            app = app.merge(mcp_router);
+        }
+
+        // Apply opt-in CORS across the full merged router (REST + /pubsub + /mcp).
+        if let Some(cors) = pgvis_router::build_cors_layer(&config) {
+            app = app.layer(cors);
         }
 
         Ok(Components {
@@ -324,6 +416,23 @@ impl Builder {
             pubsub,
             reloader,
         })
+    }
+
+    /// Connect and run a one-shot schema introspection without starting any
+    /// HTTP router, background schema reloader, or pub/sub tasks.
+    ///
+    /// Intended for CLI subcommands such as `pgvis openapi` and `pgvis inspect`.
+    pub async fn introspect_only(
+        self,
+    ) -> Result<(Arc<SchemaCache>, Arc<Config>), pgvis_core::error::Error> {
+        let config = Arc::new(self.resolve_config());
+        let backend = self.build_backend(&config).await?;
+        let introspect_config = IntrospectConfig {
+            schemas: config.schemas.clone(),
+            extra_search_path: config.extra_search_path.clone(),
+        };
+        let cache = Arc::new(backend.introspect(&introspect_config).await?);
+        Ok((cache, config))
     }
 
     /// Build the axum Router directly.
@@ -356,6 +465,13 @@ impl Builder {
         )));
         let dialect = Arc::new(backend.dialect().clone());
         let reloader = SchemaReloader::spawn(backend.clone(), cache.clone(), introspect_config);
+
+        if config.jwt_secret.is_none() && config.anon_role.is_none() {
+            tracing::warn!(
+                "MCP stdio server running without anon_role: tool calls execute as the DSN role; \
+                 set anon_role and/or --read-only for least privilege"
+            );
+        }
 
         Ok(
             pgvis_mcp::McpServer::new(cache, config, dialect, backend)
@@ -428,6 +544,38 @@ impl Builder {
     }
 }
 
+/// Bridges `pgvis_router::VerifiedAuth` (from HTTP JWT middleware) into
+/// `pgvis_mcp::McpCallerAuth` so `rmcp` passes it into `RequestContext`.
+#[cfg(feature = "mcp")]
+async fn bridge_auth_to_mcp(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(auth) = req.extensions().get::<pgvis_router::VerifiedAuth>().cloned() {
+        req.extensions_mut().insert(pgvis_mcp::McpCallerAuth {
+            role: auth.role,
+            claims: auth.claims,
+            authenticated: auth.authenticated,
+        });
+    }
+    next.run(req).await
+}
+
+/// Bridges `pgvis_router::DataCache` to `pgvis_mcp::CacheInvalidator`.
+#[cfg(feature = "mcp")]
+struct DataCacheInvalidator(Arc<pgvis_router::DataCache>);
+
+#[cfg(feature = "mcp")]
+impl pgvis_mcp::CacheInvalidator for DataCacheInvalidator {
+    fn invalidate_table(&self, table: &pgvis_core::cache::QualifiedIdentifier) {
+        self.0.invalidate_table(table);
+    }
+
+    fn invalidate_all(&self) {
+        self.0.invalidate_all();
+    }
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -475,5 +623,17 @@ mod tests {
             detect_db_kind("host=localhost dbname=mydb"),
             DbKind::Postgres
         );
+    }
+
+    #[tokio::test]
+    async fn builder_fails_closed_without_auth_unless_opted_in() {
+        let err = Builder::new("sqlite::memory:").build().await;
+        assert!(err.is_err(), "Builder must refuse unauthenticated build by default");
+
+        let ok = Builder::new("sqlite::memory:")
+            .insecure_no_auth()
+            .build()
+            .await;
+        assert!(ok.is_ok(), "insecure_no_auth opt-in should succeed: {:?}", ok.err());
     }
 }

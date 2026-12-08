@@ -133,17 +133,25 @@ pub enum PreferParams {
 }
 
 impl Preferences {
-    /// Parse a `Prefer` header value into typed preferences.
+    /// Parse a single `Prefer` header value into typed preferences.
     ///
     /// Multiple preferences are comma-separated in a single header,
-    /// or may appear in multiple `Prefer` headers (both are valid per RFC 7240).
+    /// or may appear in multiple `Prefer` headers (see [`Self::parse_all`]).
     ///
     /// Returns the parsed preferences and a list of unrecognised tokens
     /// (for `handling=strict` validation).
     pub fn parse(header_value: &str) -> (Self, Vec<String>) {
+        Self::parse_all(std::iter::once(header_value))
+    }
+
+    /// Parse and merge one or more `Prefer` header values per RFC 7240.
+    ///
+    /// The first valid occurrence of each preference wins across all headers.
+    pub fn parse_all<'a>(header_values: impl IntoIterator<Item = &'a str>) -> (Self, Vec<String>) {
         let mut prefs = Self::default();
         let mut unknown = Vec::new();
 
+        for header_value in header_values {
         for part in header_value.split(',') {
             let part = part.trim();
             if part.is_empty() {
@@ -211,8 +219,12 @@ impl Preferences {
                         }
                     }
                     "timezone" => {
-                        if prefs.timezone.is_none() {
-                            prefs.timezone = Some(value.to_string());
+                        if is_valid_timezone(value) {
+                            if prefs.timezone.is_none() {
+                                prefs.timezone = Some(value.to_string());
+                            }
+                        } else {
+                            unknown.push(part.to_string());
                         }
                     }
                     "missing" => {
@@ -263,6 +275,7 @@ impl Preferences {
             } else {
                 unknown.push(part.to_string());
             }
+        }
         }
 
         (prefs, unknown)
@@ -350,6 +363,15 @@ impl Preferences {
 
         parts.join(", ")
     }
+}
+
+/// Conservative IANA/POSIX timezone token validation (prevents header/value abuse).
+fn is_valid_timezone(tz: &str) -> bool {
+    !tz.is_empty()
+        && tz.len() <= 64
+        && tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'+' | b'-' | b':'))
 }
 
 #[cfg(test)]

@@ -3,8 +3,8 @@
 //! [`build_mcp_tools`] generates tool definitions from the SchemaCache (parallel to REST's `build_app`).
 //! [`handle_tool_call`] executes a tool call through the same `plan_request()` → SQL → execute pipeline as REST.
 
-use pgvis_core::backend::{Backend, ExecContext};
-use pgvis_core::cache::{Routine, Table, Volatility};
+use pgvis_core::backend::{Backend, ExecContext, TxEnd};
+use pgvis_core::cache::{QualifiedIdentifier, Routine, Table, Volatility};
 use pgvis_core::config::RoutingConfig;
 use pgvis_core::plan::{ActionPlan, ApiRequest, RequestBody, RequestMethod, plan_request};
 use pgvis_core::preferences::{PreferCount, PreferResolution, PreferReturn, Preferences};
@@ -16,6 +16,15 @@ use pgvis_core::select_ast::SelectItem;
 use pgvis_core::{Config, Dialect, SchemaCache};
 
 use crate::types::*;
+
+/// Optional hook allowing MCP mutations to invalidate an in-memory REST data
+/// cache without coupling `pgvis-mcp` to `pgvis-router`.
+pub trait CacheInvalidator: Send + Sync {
+    /// Invalidate cached reads for a specific table.
+    fn invalidate_table(&self, table: &QualifiedIdentifier);
+    /// Invalidate all cached reads (e.g., after a volatile RPC).
+    fn invalidate_all(&self);
+}
 
 /// Keys the tool handler interprets for every verb. When building the argument
 /// map for an RPC `call`, these must NOT be forwarded as function arguments —
@@ -186,6 +195,9 @@ pub fn build_mcp_resources(cache: &SchemaCache, config: &Config) -> Vec<McpResou
 /// Claude Desktop launches it). For Streamable HTTP deployments, consider
 /// placing an auth proxy in front of the MCP endpoint or implementing
 /// session-level token injection in a future protocol revision.
+/// Handle an MCP tool call without a per-request HTTP caller identity
+/// (runs as `config.anon_role`, refusing when `jwt_secret` is set and
+/// `anon_role` is unset).
 pub async fn handle_tool_call(
     call: &McpToolCall,
     cache: &SchemaCache,
@@ -193,20 +205,42 @@ pub async fn handle_tool_call(
     config: &Config,
     backend: &dyn Backend,
 ) -> McpToolResult {
+    handle_tool_call_with_auth(call, cache, dialect, config, backend, None, None).await
+}
+
+/// Handle an MCP tool call with optional verified caller identity (from
+/// Streamable HTTP JWT middleware) and optional data-cache invalidator.
+pub async fn handle_tool_call_with_auth(
+    call: &McpToolCall,
+    cache: &SchemaCache,
+    dialect: &Dialect,
+    config: &Config,
+    backend: &dyn Backend,
+    caller: Option<&McpCallerAuth>,
+    cache_invalidator: Option<&dyn CacheInvalidator>,
+) -> McpToolResult {
+    // 0. Authenticate FIRST — before parsing tool names, arguments, or plans —
+    //    so unauthenticated callers cannot probe schemas, table names, or
+    //    read-only configuration via differing error messages.
+    if let Err(denied) = check_caller_access(config, caller) {
+        return denied;
+    }
+
     // 1. Parse tool name → schema + verb + target
-    let (schema, verb, target) = match parse_tool_name(&call.name, &config.routing) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            // No such tool → reuse the existing NotFound code (PGRST205)
-            // rather than inventing a non-table code.
-            return McpToolResult::error_structured(
-                pgvis_core::error::ErrorCode::NotFound.as_str(),
-                e,
-                None,
-                Some("Tool names follow `{schema}{sep}{verb}_{target}`.".to_string()),
-            );
-        }
-    };
+    let (schema, verb, target) =
+        match parse_tool_name_with_schemas(&call.name, &config.routing, &config.schemas) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                // No such tool → reuse the existing NotFound code (PGRST205)
+                // rather than inventing a non-table code.
+                return McpToolResult::error_structured(
+                    pgvis_core::error::ErrorCode::NotFound.as_str(),
+                    e,
+                    None,
+                    Some("Tool names follow `{schema}{sep}{verb}_{target}`.".to_string()),
+                );
+            }
+        };
 
     // 2. Convert verb to RequestMethod. `parse_tool_name` only ever yields a
     // verb from `MCP_VERBS`, so this match is exhaustive in practice; the
@@ -317,8 +351,28 @@ pub async fn handle_tool_call(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    let limit = args.and_then(|a| a.get("limit")).and_then(json_as_u64);
-    let offset = args.and_then(|a| a.get("offset")).and_then(json_as_u64);
+    let limit = match parse_optional_u64(args, "limit") {
+        Ok(v) => v,
+        Err(msg) => {
+            return McpToolResult::error_structured(
+                pgvis_core::error::ErrorCode::InvalidRange.as_str(),
+                msg,
+                None,
+                None,
+            );
+        }
+    };
+    let offset = match parse_optional_u64(args, "offset") {
+        Ok(v) => v,
+        Err(msg) => {
+            return McpToolResult::error_structured(
+                pgvis_core::error::ErrorCode::InvalidRange.as_str(),
+                msg,
+                None,
+                None,
+            );
+        }
+    };
 
     let range = if limit.is_some() || offset.is_some() {
         Some(RangeSpec { limit, offset })
@@ -396,7 +450,9 @@ pub async fn handle_tool_call(
     // 4. Plan the request (same pipeline as REST)
     let plan = match plan_request(&api_request, cache, dialect, config) {
         Ok(plan) => plan,
-        Err(err) => return McpToolResult::from_core_error(&err),
+        Err(err) => {
+            return McpToolResult::from_core_error_with_verbosity(&err, config.verbose_errors);
+        }
     };
 
     // Routing flag for read-replica selection. For table verbs this is the verb;
@@ -432,17 +488,17 @@ pub async fn handle_tool_call(
     };
     let (sql, params) = match render_result {
         Ok(rendered) => rendered,
-        Err(err) => return McpToolResult::from_core_error(&err),
+        Err(err) => {
+            return McpToolResult::from_core_error_with_verbosity(&err, config.verbose_errors);
+        }
     };
 
-    // 6. Refuse anonymous access when the deployment requires auth.
-    if let Err(denied) = require_anonymous_access(config) {
-        return denied;
-    }
-
-    // 7. Build ExecContext.
-    let mut exec_ctx = anonymous_exec_context(config, is_mutation);
+    // 6. Build ExecContext from verified caller auth (or anonymous fallback).
+    let mut exec_ctx = caller_exec_context(config, caller, is_mutation);
     exec_ctx.require_primary = !pgvis_core::plan::replica_read_eligible(&plan, cache);
+    if let ActionPlan::Call(ref call_plan) = plan {
+        exec_ctx.isolation_level = call_plan.function_info.isolation_level;
+    }
 
     // 8. Execute via backend, bounded by a per-call deadline.
     //
@@ -478,6 +534,22 @@ pub async fn handle_tool_call(
 
     match exec_result {
         Ok(result) => {
+            // Invalidate any shared REST data cache on committed mutations or
+            // volatile RPCs so REST clients don't observe stale rows written via MCP.
+            if exec_ctx.tx_end != Some(TxEnd::Rollback) {
+                if let Some(inv) = cache_invalidator {
+                    match &plan {
+                        ActionPlan::Mutate(m) => inv.invalidate_table(&m.target),
+                        ActionPlan::Call(c)
+                            if c.function_info.volatility == Volatility::Volatile =>
+                        {
+                            inv.invalidate_all();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             // If count was requested, return structured response with total
             let count_requested = args
                 .and_then(|a| a.get("count"))
@@ -499,20 +571,25 @@ pub async fn handle_tool_call(
                 McpToolResult::success_text(body_str)
             }
         }
-        Err(err) => McpToolResult::from_core_error(&err),
+        Err(err) => McpToolResult::from_core_error_with_verbosity(&err, config.verbose_errors),
     }
 }
 
-/// Refuse an MCP call when the deployment requires auth.
+/// Check whether `caller` is allowed to invoke MCP tools/resources under `config`.
 ///
-/// The MCP surface currently has no token-passing / CallerIdentity
-/// mechanism (see [`handle_tool_call`]'s "Auth model" doc), so every call is
-/// anonymous. If a `jwt_secret` is configured the operator has opted into
-/// auth; when there is ALSO no `anon_role`, REST rejects anonymous requests
-/// (PGRST300/302) rather than running as the pool's connection role. MCP
-/// must do the same — otherwise it would execute as the DSN role (often the
-/// table owner, bypassing RLS), a privilege escalation. Mirror REST and
-/// refuse with the anonymous-access-disabled code (PGRST302).
+/// An authenticated HTTP JWT caller passes directly; unauthenticated / stdio
+/// callers must satisfy [`require_anonymous_access`].
+pub(crate) fn check_caller_access(
+    config: &Config,
+    caller: Option<&McpCallerAuth>,
+) -> Result<(), McpToolResult> {
+    if caller.is_some_and(|c| c.authenticated) {
+        return Ok(());
+    }
+    require_anonymous_access(config)
+}
+
+/// Refuse an anonymous MCP call when the deployment requires auth.
 pub(crate) fn require_anonymous_access(config: &Config) -> Result<(), McpToolResult> {
     if config.jwt_secret.is_some() && config.anon_role.is_none() {
         return Err(McpToolResult::error_structured(
@@ -521,8 +598,8 @@ pub(crate) fn require_anonymous_access(config: &Config) -> Result<(), McpToolRes
              (jwt_secret is set) and no anon_role is configured.",
             None,
             Some(
-                "Configure an anon_role to allow unauthenticated MCP tool calls, \
-                 or place an auth proxy in front of the MCP endpoint."
+                "Provide a valid Authorization: Bearer <token> header on Streamable HTTP, \
+                 or configure an anon_role."
                     .to_string(),
             ),
         ));
@@ -530,23 +607,58 @@ pub(crate) fn require_anonymous_access(config: &Config) -> Result<(), McpToolRes
     Ok(())
 }
 
-/// The [`ExecContext`] every MCP call runs under. Role is the configured
-/// anon_role (may be None when no jwt_secret is set —
-/// [`require_anonymous_access`] ensures we never fall through to the
-/// connection role while auth is required).
-pub(crate) fn anonymous_exec_context(config: &Config, is_mutation: bool) -> ExecContext {
+/// Build the configured Postgres `search_path` (`schemas` + `extra_search_path`).
+fn build_search_path(config: &Config) -> Vec<String> {
+    let mut path = Vec::with_capacity(config.schemas.len() + config.extra_search_path.len());
+    for s in config
+        .schemas
+        .iter()
+        .chain(config.extra_search_path.iter())
+    {
+        if !s.is_empty() && !path.contains(s) {
+            path.push(s.clone());
+        }
+    }
+    path
+}
+
+/// Build an [`ExecContext`] from `caller` (if verified via HTTP JWT) or
+/// anonymous config defaults, honoring `tx_rollback_all` and `search_path`.
+pub(crate) fn caller_exec_context(
+    config: &Config,
+    caller: Option<&McpCallerAuth>,
+    is_mutation: bool,
+) -> ExecContext {
+    let (role, claims) = match caller {
+        Some(c) if c.authenticated => (c.role.clone(), c.claims.clone()),
+        Some(c) => (c.role.clone().or_else(|| config.anon_role.clone()), None),
+        None => (config.anon_role.clone(), None),
+    };
     ExecContext {
-        role: config.anon_role.clone(),
-        claims: None,
+        role,
+        claims,
         pre_request: config.pre_request.clone(),
         statement_timeout: config.statement_timeout_ms,
-        tx_end: None,
+        tx_end: if config.tx_rollback_all {
+            Some(TxEnd::Rollback)
+        } else {
+            None
+        },
         is_mutation,
         require_primary: false,
         raw_body: false,
         max_affected: None,
         single_row: false,
+        isolation_level: None,
+        search_path: build_search_path(config),
+        timezone: None,
     }
+}
+
+/// The [`ExecContext`] an anonymous MCP call runs under.
+#[allow(dead_code)]
+pub(crate) fn anonymous_exec_context(config: &Config, is_mutation: bool) -> ExecContext {
+    caller_exec_context(config, None, is_mutation)
 }
 
 // ---------------------------------------------------------------------------
@@ -881,6 +993,40 @@ fn mcp_tool_name(routing: &RoutingConfig, schema: &str, verb: &str, target: &str
 /// or a leading `"{verb}_"` (default schema), which disambiguates even when the
 /// schema contains the separator. Unknown verbs / malformed names return a
 /// clear error rather than mis-routing.
+/// Parse a tool name using configured schemas first (to disambiguate schemas
+/// or targets containing verb substrings), then falling back to verb-anchor scan.
+fn parse_tool_name_with_schemas<'a>(
+    name: &'a str,
+    routing: &'a RoutingConfig,
+    known_schemas: &[String],
+) -> Result<(&'a str, &'a str, &'a str), String> {
+    let sep = safe_separator(routing);
+    let mut sep_buf = [0u8; 4];
+    let sep_str: &str = sep.encode_utf8(&mut sep_buf);
+
+    // 1. Exact known-schema prefix match (longest schema first to avoid
+    //    prefix-shadowing when e.g. both "app" and "app_v2" are exposed).
+    let mut schemas_by_len: Vec<&str> = known_schemas.iter().map(String::as_str).collect();
+    schemas_by_len.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for schema_name in schemas_by_len {
+        if let Some(after_schema) = name.strip_prefix(schema_name) {
+            if let Some(after_sep) = after_schema.strip_prefix(sep_str) {
+                for verb in MCP_VERBS {
+                    let prefix = format!("{verb}_");
+                    if let Some(target) = after_sep.strip_prefix(&prefix) {
+                        if !target.is_empty() {
+                            return Ok((&name[..schema_name.len()], verb, target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    parse_tool_name(name, routing)
+}
+
+#[allow(dead_code)]
 fn parse_tool_name<'a>(
     name: &'a str,
     routing: &'a RoutingConfig,
@@ -951,6 +1097,21 @@ fn parse_mcp_filters(
         }
     }
     Ok(filters)
+}
+
+/// Parse an optional `limit` / `offset` argument strictly: absent or `null`
+/// yields `Ok(None)`, while non-numeric / negative values return `Err` instead
+/// of silently dropping the cap.
+fn parse_optional_u64(
+    args: Option<&serde_json::Map<String, serde_json::Value>>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let Some(val) = args.and_then(|a| a.get(key)).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    json_as_u64(val)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid `{key}`: expected a non-negative integer"))
 }
 
 /// Coerce a JSON value into a `u64`, accepting both a JSON number and a numeric

@@ -34,7 +34,7 @@ struct Reader {
 }
 impl Reader {
     fn set_status(&self, result: Result<(), &'static str>) {
-        let mut reason = self.reason.lock().expect("reader status");
+        let mut reason = self.reason.lock().unwrap_or_else(|e| e.into_inner());
         if self.retired.load(Relaxed) {
             return;
         }
@@ -42,7 +42,7 @@ impl Reader {
         self.eligible.store(result.is_ok(), Relaxed);
     }
     fn retire(&self) {
-        let mut reason = self.reason.lock().expect("reader status");
+        let mut reason = self.reason.lock().unwrap_or_else(|e| e.into_inner());
         self.retired.store(true, Relaxed);
         self.eligible.store(false, Relaxed);
         *reason = "retiring";
@@ -170,9 +170,9 @@ impl PgReplicaBackend {
         pool_cfg: &PoolConfig,
         config: &ReplicaConfig,
     ) -> Result<Self, Error> {
-        if config.health_check_interval_ms == 0 {
+        if config.health_check_interval_ms < 50 {
             return Err(Error::Introspection(
-                "replica health_check_interval_ms must be positive".into(),
+                "replica health_check_interval_ms must be at least 50ms".into(),
             ));
         }
         let discovery = config
@@ -255,12 +255,12 @@ impl PgReplicaBackend {
     }
 
     pub fn eligible_readers(&self) -> u32 {
-        let t = self.topology.lock().expect("replica topology");
+        let t = self.topology.lock().unwrap_or_else(|e| e.into_inner());
         t.readers.iter().filter(|r| t.eligible(r)).count() as u32
     }
 
     fn pick_read_pool(&self) -> Option<Arc<Reader>> {
-        let topology = self.topology.lock().expect("replica topology");
+        let topology = self.topology.lock().unwrap_or_else(|e| e.into_inner());
         let eligible = || topology.readers.iter().filter(|r| topology.eligible(r));
         let count = eligible().count();
         if count == 0 {
@@ -276,7 +276,7 @@ impl PgReplicaBackend {
 impl Drop for PgReplicaBackend {
     fn drop(&mut self) {
         self.monitor_handle.abort();
-        let topology = self.topology.lock().expect("replica topology");
+        let topology = self.topology.lock().unwrap_or_else(|e| e.into_inner());
         for reader in topology.readers.iter().chain(&topology.retiring) {
             reader.retire();
         }
@@ -349,7 +349,7 @@ impl Backend for PgReplicaBackend {
         Some(self.primary.status())
     }
     fn reader_pool_status(&self) -> Vec<ReaderPoolStatus> {
-        let t = self.topology.lock().expect("replica topology");
+        let t = self.topology.lock().unwrap_or_else(|e| e.into_inner());
         t.readers
             .iter()
             .chain(&t.retiring)
@@ -361,7 +361,7 @@ impl Backend for PgReplicaBackend {
                 retiring: r.retired.load(Relaxed),
                 is_primary: r.primary,
                 eligible: t.eligible(r),
-                status: *r.reason.lock().expect("reader status"),
+                status: *r.reason.lock().unwrap_or_else(|e| e.into_inner()),
                 pool: r.pool.status(),
             })
             .collect()
@@ -370,7 +370,7 @@ impl Backend for PgReplicaBackend {
         if !self.discovery_enabled {
             return None;
         }
-        let t = self.topology.lock().expect("replica topology");
+        let t = self.topology.lock().unwrap_or_else(|e| e.into_inner());
         Some(ReplicaDiscoveryStatus {
             status: t.discovery_reason,
             successful_refreshes: t.successful_refreshes,
@@ -409,7 +409,7 @@ async fn health_monitor_loop(
                 let snapshot = tokio::time::timeout(timeout, d.snapshot(&primary))
                     .await
                     .unwrap_or(Err("discovery_timeout"));
-                let mut t = topology.lock().expect("replica topology");
+                let mut t = topology.lock().unwrap_or_else(|e| e.into_inner());
                 match snapshot {
                     Ok(snapshot) => {
                         if t.refresh(snapshot, d, &pool_cfg, &probe_cfg).is_err() {
@@ -442,7 +442,7 @@ async fn health_monitor_loop(
                 .flatten()
         };
         let (readers, discovered_valid) = {
-            let t = topology.lock().expect("replica topology");
+            let t = topology.lock().unwrap_or_else(|e| e.into_inner());
             let valid = t.discovery_reason == "healthy"
                 && primary_state.as_ref().is_some_and(|p| {
                     t.identity
@@ -479,7 +479,7 @@ async fn health_monitor_loop(
         // Prune only after all probe futures have relinquished their checkouts.
         topology
             .lock()
-            .expect("replica topology")
+            .unwrap_or_else(|e| e.into_inner())
             .retiring
             .retain(|r| !r.drained());
         tokio::time::sleep(interval).await;

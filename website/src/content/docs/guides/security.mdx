@@ -1,0 +1,179 @@
+---
+title: Production Security & Hardening
+description: Securing PostgreSQL, JWT authentication, DDoS limits, MCP, Pub/Sub, and Rust embeddings in production.
+---
+
+pgvis exposes your database schema directly over HTTP and MCP. By design, **your database roles, privileges, and Row-Level Security (RLS) policies are the primary security boundary**, while pgvis enforces authentication, safe SQL rendering, role isolation, and resource bounds in front of it.
+
+A misconfigured database role or missing RLS policy can expose every table in an exposed schema. Follow this checklist before exposing pgvis to untrusted users or AI agents.
+
+## 1. PostgreSQL Role & Schema Isolation
+
+Never point pgvis at a superuser or table-owner DSN without strict role switching, and never expose internal schemas directly.
+
+### Dedicated `api` schema
+
+Keep internal tables in a private schema (e.g., `private` or `app_internal`) and expose only a dedicated `api` schema containing views, explicitly granted tables, and carefully audited RPC functions:
+
+```sql
+CREATE SCHEMA IF NOT EXISTS api;
+CREATE SCHEMA IF NOT EXISTS private;
+```
+
+```toml
+schemas = ["api"]
+extra_search_path = []
+```
+
+### `NOINHERIT` authenticator role
+
+Create a dedicated login role for `PGVIS_DSN` with **`NOINHERIT`** and **no table ownership**. Grant it membership in your request roles so pgvis can `SET LOCAL ROLE` per transaction:
+
+```sql
+-- Login role used by PGVIS_DSN (owns nothing, inherits nothing)
+CREATE ROLE authenticator NOINHERIT LOGIN PASSWORD '...';
+
+-- Request roles switched to via JWT `role` claim or `anon_role`
+CREATE ROLE web_anon NOLOGIN;
+CREATE ROLE authenticated NOLOGIN;
+
+GRANT web_anon TO authenticator;
+GRANT authenticated TO authenticator;
+
+-- Least-privilege grants on the exposed schema only
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA api TO web_anon, authenticated;
+GRANT SELECT ON api.public_items TO web_anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON api.user_notes TO authenticated;
+```
+
+### Enforce Row-Level Security (RLS)
+
+Enable **and force** RLS on every multi-tenant table:
+
+```sql
+ALTER TABLE api.user_notes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api.user_notes FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY user_notes_owner ON api.user_notes
+  FOR ALL TO authenticated
+  USING (
+    user_id = (nullif(current_setting('request.jwt.claims', true), '')::json->>'sub')::uuid
+  )
+  WITH CHECK (
+    user_id = (nullif(current_setting('request.jwt.claims', true), '')::json->>'sub')::uuid
+  );
+```
+
+:::caution[Revoke `PUBLIC` `EXECUTE` on functions]
+PostgreSQL grants `EXECUTE` on newly created functions to `PUBLIC` by default. Any function in an exposed schema is callable via `POST /rpc/{fn}` or MCP `call_{fn}` unless you explicitly revoke `PUBLIC`:
+
+```sql
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA api FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA api REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.search_items(text) TO authenticated;
+```
+:::
+
+## 2. JWT Authentication
+
+- **Strong signing keys:** Symmetric HMAC secrets (`HS256`/`HS384`/`HS512`) must be at least **32 bytes** (256 bits) of cryptographically random entropy — pgvis rejects shorter HMAC secrets at verification time. Prefer asymmetric `EdDSA` or `RS256` with the PEM-encoded public key in `PGVIS_JWT_SECRET` so pgvis never holds the signing key.
+- **Require expiration, audience, and issuer:**
+  - `jwt_require_exp = true` (default) rejects tokens without an `exp` claim.
+  - Set `jwt_aud` and `jwt_iss` whenever your identity provider issues tokens for multiple services.
+- **Restrict allowed roles:** Set `allowed_roles` to the exact list of database roles a JWT may assume (e.g., `["authenticated", "support_readonly"]`). Even if a token is minted with `role = "postgres"` or an internal role, pgvis rejects it with `403`. pgvis also unconditionally rejects `role = "none"` (case-insensitive) and whitespace/control characters so no token can reset back to `session_user`.
+- **Fail closed on malformed headers:** Any request carrying a malformed `Authorization` header (e.g. `Basic ...`, empty `Bearer `) receives `401` and never silently falls back to `anon_role`.
+- **Strict config validation:** Both TOML config files and `PGVIS_*` environment variables fail fast at startup on unknown or mistyped keys (e.g. `PGVIS_JWT_SECRETT` or `PGVIS_PUBSUB_AUTHORIZE_FUNCTION` missing `__`).
+
+```toml
+jwt_algo = "EdDSA"
+jwt_aud = "https://api.example.com"
+jwt_iss = "https://auth.example.com"
+jwt_require_exp = true
+allowed_roles = ["authenticated", "web_anon"]
+anon_role = "web_anon"
+```
+
+Pass the key via environment variable rather than committing it to `pgvis.toml`:
+
+```bash
+export PGVIS_JWT_SECRET="$(cat /run/secrets/jwt_public_key.pem)"
+```
+
+## 3. Transport Security & Secrets Hygiene
+
+- **Reverse proxy + HTTPS:** `pgvis serve` binds `127.0.0.1:3000` by default. Always terminate TLS at a reverse proxy (Caddy, Envoy, Nginx, Cloudflare, ALB) in front of pgvis.
+- **Database TLS:** Always include `sslmode=require` in `PGVIS_DSN` for non-loopback Postgres hosts (pgvis logs a startup warning if omitted). Server certificates are verified against the system trust store or `SSL_CERT_FILE`.
+- **Never put passwords on CLI argv:** Pass `PGVIS_DSN` and `PGVIS_REPLICA_DSNS` via environment variables or secret files — CLI arguments like `--dsn postgres://user:pw@...` are visible in `ps` / `/proc/<pid>/cmdline` (pgvis emits a startup warning if detected).
+- **Redacted logs & serialization:** `Config`'s `Debug` output and serializer redact `jwt_secret` and `replica_dsns`, and startup logs strip DSN credentials and query parameters.
+- **CORS:** Disabled by default. Set `cors_allowed_origins` to an explicit list of trusted frontend origins (avoid `*` with authenticated endpoints).
+
+## 4. DDoS & Resource-Exhaustion Controls
+
+pgvis ships with conservative defaults to bound CPU, memory, and database load:
+
+| Control | Default | Purpose |
+|---------|---------|---------|
+| `max_rows` | `1000` | Caps rows returned per read and per embedded relation (set `0` for unlimited) |
+| `statement_timeout_ms` | `30000` | Aborts runaway SQL queries on both Postgres (`SET LOCAL`) and SQLite (progress handler) |
+| `count_exact_enabled` | `true` | Set `false` on public APIs with large tables to block `Prefer: count=exact` full scans |
+| `aggregates_enabled` | `false` | Keeps expensive `sum`/`avg`/`count` disabled unless opted in |
+| `pool.size` / `pool.max_waiters` | `16` / `256` | Bounds Postgres connections and queued waiters (fast `503` under saturation) |
+| `pool.query_timeout_ms` | `35000` | Bounds total checkout + network wait and sends Postgres query cancellation on timeout |
+| `cache.max_entry_bytes` / `max_total_bytes` | `256 KiB` / `64 MiB` | Bounds in-memory data-cache footprint |
+| HTTP server limits | `1024` concurrent, `2 MiB` body | Enforced by `pgvis serve` before handler execution |
+| Parser & planner caps | Nesting `32`, embeds `5` deep / `16` total, JSON path `16`, `in.()` `1000` items, bulk insert `50_000` rows | Prevents stack overflows, cartesian-join explosions, and memory spikes |
+
+Authenticated requests are verified in pre-body middleware so unauthenticated traffic is rejected before JSON bodies are buffered or queries are planned.
+
+## 5. Securing MCP (`/mcp` and `pgvis mcp`)
+
+### Streamable HTTP (`/mcp`)
+
+- **End-to-end JWT auth:** `/mcp` runs behind the same pre-body JWT middleware as REST. Unauthenticated requests are rejected with `401` before session allocation when `jwt_secret` is set and `anon_role` is unset. Verified Bearer JWT roles and claims are propagated into tool execution and `pubsub_publish` so Postgres RLS applies per caller.
+- **DNS rebinding & Origin protection:** Configure `[mcp]` explicitly for non-loopback deployments:
+
+```toml
+[mcp]
+allowed_hosts = ["api.example.com"]
+allowed_origins = ["https://app.example.com:443"]
+max_sessions = 256
+session_idle_timeout_secs = 120
+```
+
+By default, `allowed_hosts` accepts loopback only (`localhost`, `127.0.0.1`, `::1`), and `Origin` validation rejects any cross-origin browser request not listed in `allowed_origins`.
+- **Read-only mode:** Set `read_only = true` when exposing an agent that should only browse data (enforced across REST mutations, volatile RPCs, MCP write/RPC tools, and Pub/Sub publish).
+
+### Stdio (`pgvis mcp`)
+
+Always pair stdio MCP with a dedicated least-privilege `PGVIS_ANON_ROLE` (and `--read-only` when writes are not needed) rather than running as the DSN's connection role.
+
+## 6. Securing Pub/Sub
+
+- Set `pubsub.allowed_channels` to an explicit allowlist of channel globs.
+- For multi-tenant deployments, configure `pubsub.authorize_function` so PostgreSQL checks every subscribe and publish against the caller's role and JWT claims.
+- When `authorize_function` is configured, `GET /pubsub` and MCP `pubsub_channels` are disabled by default (unless `diagnostics_enabled = true`) so tenants cannot enumerate other tenants' active channel names.
+- SSE connections automatically terminate when the caller's JWT `exp` passes or after `pubsub.max_sse_duration_secs` (default 1 hour).
+
+## 7. Data Cache Caveats
+
+The in-memory data cache (`cache.enabled = true`) keys entries with a 256-bit per-process HMAC-SHA256 over `(role, canonical JWT claims, rendered SQL, parameters)` plus a per-table generation counter. Keep in mind:
+
+- **Single-instance invalidation:** Writes on instance A invalidate instance A immediately; other instances serve cached entries until `ttl_seconds` expires. Keep `ttl_seconds` very short (e.g. `1`–`5`s) in multi-instance clusters.
+- **Cross-table RLS & triggers:** Mutations invalidate only the target table. If an RLS policy on table A reads a permissions table B, or a trigger on B updates A, cached reads of A remain valid up to `ttl_seconds`.
+- **Automatically bypassed:** Queries with embeds, views, reads with `pre_request` hooks, reads with database-supplied `response.status`/`response.headers` GUCs, and replica-routed reads are never stored in the cache. MCP mutations on the same instance automatically invalidate the shared REST data cache.
+
+## 8. Diagnostics & Error Responses
+
+- **`GET /healthz`** is always available unauthenticated and returns `{"status":"ok"}` for load-balancer liveness checks.
+- **`GET /pgvis/cache`** is **disabled (`404`) by default**. Enable `diagnostics_enabled = true` only when needed (it still requires normal API authentication and redacts discovered replica IPs/ports unless `verbose_errors = true`).
+- **`verbose_errors = false`** (default) logs full details server-side while returning generic messages for `5xx` errors and stripping PostgreSQL `Key (...)` / `Failing row contains (...)` row-value details from `4xx` constraint errors.
+- **`openapi_mode = "Disabled"`** hides both the OpenAPI spec and the root schema list (`404`).
+
+## 9. Rust Embedding (`pgvis-lib`) Checklist
+
+- `Builder::build()` and `Builder::build_components()` **fail closed** when neither `jwt_secret` nor `anon_role` is configured. Only call `.insecure_no_auth()` in local development, tests, or when an outer application middleware enforces authentication before delegating to the router.
+- `CallerIdentity::anonymous()` for in-process `AppState::call_rpc*` / `call_read*` runs under the DSN connection's default role (no `SET LOCAL ROLE`). Use `CallerIdentity::with_role(...)` or pass explicit `claims` whenever executing on behalf of an end user.
+- For apps that share one `AppState` between internal queries and an embedded HTTP router, set `max_rows = None` on the internal `AppState` and clone it with `max_rows = Some(1000)`, `count_exact_enabled = false`, `diagnostics_enabled = false`, and `verbose_errors = false` for the HTTP router.
+- Pass a shared `tokio_util::sync::CancellationToken` via `Builder::with_shutdown(...)` so SSE and MCP HTTP streams drain cleanly on shutdown.
+- Avoid `PgBackend::pool()` directly in request handlers — it bypasses admission control, query deadlines, and pool metrics.

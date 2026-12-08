@@ -61,6 +61,7 @@ async fn rpc_post(fn_name: &str, body: serde_json::Value) -> reqwest::Response {
 }
 
 /// POST to RPC with Prefer header.
+#[allow(dead_code)]
 async fn rpc_post_prefer(fn_name: &str, body: serde_json::Value, pref: &str) -> reqwest::Response {
     let s = server_info();
     s.client
@@ -672,6 +673,7 @@ fn in_process_state() -> &'static InProcessState {
 
                 let components = pgvis_lib::Builder::new(&dsn)
                     .schemas(vec!["test".to_string()])
+                    .insecure_no_auth()
                     .build_components()
                     .await
                     .expect("failed to build components");
@@ -983,6 +985,7 @@ async fn nullable_scalar_distinguishes_sql_null_from_no_row() {
         CREATE OR REPLACE FUNCTION test_scalar_contract.no_rows() RETURNS SETOF bigint LANGUAGE sql STABLE AS 'SELECT 1::bigint WHERE false';").await.unwrap();
     let components = pgvis_lib::Builder::new(&dsn)
         .schemas(vec!["test_scalar_contract"])
+        .insecure_no_auth()
         .build_components()
         .await
         .unwrap();

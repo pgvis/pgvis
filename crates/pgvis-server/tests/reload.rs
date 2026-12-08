@@ -33,6 +33,7 @@ async fn start() -> (String, pgvis_lib::SchemaReloader) {
     config.cache.cache_lists = true;
     let components = pgvis_lib::Builder::new(test_dsn())
         .config(config)
+        .insecure_no_auth()
         .build_components()
         .await
         .unwrap();
@@ -148,6 +149,7 @@ async fn dropping_components_stops_the_reloader_and_its_connections() {
     config.pubsub.enabled = true;
     let components = pgvis_lib::Builder::new(&dsn)
         .config(config)
+        .insecure_no_auth()
         .build_components()
         .await
         .unwrap();

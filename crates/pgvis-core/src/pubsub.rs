@@ -197,11 +197,14 @@ pub trait PubSubBackend: Send + Sync + 'static {
 ///
 /// | Env Var | Field |
 /// |---------|-------|
-/// | `PGVIS_PUBSUB_ENABLED` | `enabled` |
-/// | `PGVIS_PUBSUB_CHANNEL_PREFIX` | `channel_prefix` |
-/// | `PGVIS_PUBSUB_MAX_PAYLOAD_BYTES` | `max_payload_bytes` |
-/// | `PGVIS_PUBSUB_MAX_SUBSCRIBERS` | `max_subscribers` |
-/// | `PGVIS_PUBSUB_CHANNEL_BUFFER_SIZE` | `channel_buffer_size` |
+/// | `PGVIS_PUBSUB__ENABLED` (or `PGVIS_PUBSUB_ENABLED` on `serve`) | `enabled` |
+/// | `PGVIS_PUBSUB__CHANNEL_PREFIX` (or `PGVIS_PUBSUB_CHANNEL_PREFIX` on `serve`) | `channel_prefix` |
+/// | `PGVIS_PUBSUB__MAX_PAYLOAD_BYTES` | `max_payload_bytes` |
+/// | `PGVIS_PUBSUB__MAX_SUBSCRIBERS` | `max_subscribers` |
+/// | `PGVIS_PUBSUB__MAX_SUBSCRIBERS_PER_IDENTITY` | `max_subscribers_per_identity` |
+/// | `PGVIS_PUBSUB__CHANNEL_BUFFER_SIZE` | `channel_buffer_size` |
+/// | `PGVIS_PUBSUB__AUTHORIZE_FUNCTION` | `authorize_function` |
+/// | `PGVIS_PUBSUB__MAX_SSE_DURATION_SECS` | `max_sse_duration_secs` |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PubSubConfig {
     /// Master switch. When false, all pub/sub endpoints return 404/501.
@@ -308,7 +311,7 @@ pub struct PubSubConfig {
     #[serde(default = "default_reconnect_max_ms")]
     pub reconnect_max_ms: u64,
 
-    /// SSE keepalive interval in seconds.
+    /// SSE keepalive interval in seconds (clamped to `>= 1`).
     ///
     /// The SSE endpoint sends a `: keepalive` comment at this interval to
     /// prevent proxy/load-balancer timeouts on idle connections.
@@ -316,6 +319,14 @@ pub struct PubSubConfig {
     /// Default: `15`.
     #[serde(default = "default_keepalive_interval_secs")]
     pub keepalive_interval_secs: u64,
+
+    /// Maximum duration in seconds for an SSE subscription stream (`0` = no
+    /// fixed cap beyond JWT `exp`). Forces clients to reconnect and
+    /// re-authorize periodically.
+    ///
+    /// Default: `3600` (1 hour).
+    #[serde(default = "default_max_sse_duration_secs")]
+    pub max_sse_duration_secs: u64,
 }
 
 impl Default for PubSubConfig {
@@ -332,6 +343,7 @@ impl Default for PubSubConfig {
             reconnect_base_ms: default_reconnect_base_ms(),
             reconnect_max_ms: default_reconnect_max_ms(),
             keepalive_interval_secs: default_keepalive_interval_secs(),
+            max_sse_duration_secs: default_max_sse_duration_secs(),
         }
     }
 }
@@ -490,7 +502,10 @@ pub async fn publish(
         }
         None => format!("SELECT to_json({notify}) AS body"),
     };
-    let result = match backend.execute(ctx, &sql, &params).await {
+    let mut publish_ctx = ctx.clone();
+    publish_ctx.is_mutation = true;
+    publish_ctx.require_primary = true;
+    let result = match backend.execute(&publish_ctx, &sql, &params).await {
         Ok(result) => result,
         Err(e) if config.authorize_function.is_some() => return Err(denied_by_db(channel, e)),
         Err(e) => return Err(e),
@@ -616,6 +631,10 @@ fn default_reconnect_max_ms() -> u64 {
 
 fn default_keepalive_interval_secs() -> u64 {
     15
+}
+
+fn default_max_sse_duration_secs() -> u64 {
+    3600
 }
 
 // ---------------------------------------------------------------------------

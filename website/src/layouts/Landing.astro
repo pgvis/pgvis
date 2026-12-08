@@ -89,7 +89,7 @@ const jsonLd = {
         is:inline
         defer
         src="https://static.cloudflareinsights.com/beacon.min.js"
-        data-cf-beacon={`{"token": "${cfAnalyticsToken}"}`}
+        data-cf-beacon={JSON.stringify({ token: cfAnalyticsToken })}
       />
     )}
   </head>
@@ -144,7 +144,7 @@ const jsonLd = {
         </div>
       </div>
       <div class="footer-bottom container">
-        <span>© {new Date().getFullYear()} pgvis contributors · Licensed under Apache-2.0</span>
+        <span>© {new Date().getFullYear()} pgvis contributors · Licensed under Apache-2.0 OR MIT</span>
         <a
           class="footer-github"
           href="https://github.com/pgvis/pgvis"

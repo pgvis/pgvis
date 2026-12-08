@@ -79,6 +79,12 @@ pub fn resolve_column<'a>(table: &'a Table, name: &str) -> Result<&'a crate::cac
 // Select item resolution
 // ---------------------------------------------------------------------------
 
+/// Maximum nesting depth for embedded relations (`select=a(b(c(...)))`).
+pub const MAX_EMBED_DEPTH: usize = 5;
+
+/// Maximum total embedded relations in a single request (prevents subquery fan-out).
+pub const MAX_EMBEDS: usize = 16;
+
 /// Resolve all select items against the table's columns.
 /// Returns resolved columns and embedded resources separately.
 pub fn resolve_select_items(
@@ -88,6 +94,30 @@ pub fn resolve_select_items(
     items: &[SelectItem],
     dialect: &Dialect,
     config: &PlanConfig,
+) -> Result<(Vec<ResolvedSelect>, Vec<EmbeddedResource>), Error> {
+    let mut total_embeds = 0usize;
+    resolve_select_items_bounded(
+        cache,
+        table,
+        schema,
+        items,
+        dialect,
+        config,
+        0,
+        &mut total_embeds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_select_items_bounded(
+    cache: &SchemaCache,
+    table: &Table,
+    schema: &str,
+    items: &[SelectItem],
+    dialect: &Dialect,
+    config: &PlanConfig,
+    depth: usize,
+    total_embeds: &mut usize,
 ) -> Result<(Vec<ResolvedSelect>, Vec<EmbeddedResource>), Error> {
     let mut selects = Vec::new();
     let mut embeds = Vec::new();
@@ -102,11 +132,29 @@ pub fn resolve_select_items(
                 selects.push(resolved);
             }
             SelectItem::Relation(rel) => {
-                let embed = resolve_embed(cache, table, schema, rel, dialect, config)?;
+                let embed = resolve_embed_bounded(
+                    cache,
+                    table,
+                    schema,
+                    rel,
+                    dialect,
+                    config,
+                    depth + 1,
+                    total_embeds,
+                )?;
                 embeds.push(embed);
             }
             SelectItem::Spread(spread) => {
-                let embed = resolve_spread(cache, table, schema, spread, dialect, config)?;
+                let embed = resolve_spread_bounded(
+                    cache,
+                    table,
+                    schema,
+                    spread,
+                    dialect,
+                    config,
+                    depth + 1,
+                    total_embeds,
+                )?;
                 embeds.push(embed);
             }
         }
@@ -167,6 +215,41 @@ pub fn resolve_embed(
     dialect: &Dialect,
     config: &PlanConfig,
 ) -> Result<EmbeddedResource, Error> {
+    let mut total_embeds = 0usize;
+    resolve_embed_bounded(
+        cache,
+        parent_table,
+        schema,
+        rel,
+        dialect,
+        config,
+        1,
+        &mut total_embeds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_embed_bounded(
+    cache: &SchemaCache,
+    parent_table: &Table,
+    schema: &str,
+    rel: &RelationSelect,
+    dialect: &Dialect,
+    config: &PlanConfig,
+    depth: usize,
+    total_embeds: &mut usize,
+) -> Result<EmbeddedResource, Error> {
+    if depth > MAX_EMBED_DEPTH {
+        return Err(Error::invalid_select(format!(
+            "embedded relation nesting exceeds maximum depth of {MAX_EMBED_DEPTH}"
+        )));
+    }
+    *total_embeds += 1;
+    if *total_embeds > MAX_EMBEDS {
+        return Err(Error::invalid_select(format!(
+            "query exceeds maximum of {MAX_EMBEDS} embedded relations"
+        )));
+    }
     // 1. Find relationship(s) between parent and target
     let parent_id = &parent_table.ident;
     let relationships = cache.find_relationships(parent_id);
@@ -242,8 +325,16 @@ pub fn resolve_embed(
     } else {
         rel.children.clone()
     };
-    let (child_selects, child_embeds) =
-        resolve_select_items(cache, target_table, schema, &child_items, dialect, config)?;
+    let (child_selects, child_embeds) = resolve_select_items_bounded(
+        cache,
+        target_table,
+        schema,
+        &child_items,
+        dialect,
+        config,
+        depth,
+        total_embeds,
+    )?;
 
     // 7b. Expand Star to explicit columns for embed sub-plans.
     //     SQLite embeds need explicit column names for json_object(); Postgres
@@ -254,7 +345,9 @@ pub fn resolve_embed(
     //     enablement check applies to children and GROUP BY synthesis works.
     let child_aggregates = validate::validate_aggregates(&child_selects, config)?;
 
-    // 8. Build child read plan
+    // 8. Build child read plan — enforce server-side max_rows on child embeds
+    //    so to-many embeds cannot bypass max_rows and cause OOM.
+    let child_limit = effective_max_rows(config.max_rows);
     let child_plan = ReadPlan {
         target: target_id.clone(),
         table_info: resolve_table_info(target_table),
@@ -263,7 +356,7 @@ pub fn resolve_embed(
         filters: Vec::new(),
         order: Vec::new(),
         range: ResolvedRange {
-            limit: None,
+            limit: child_limit,
             offset: None,
             cursor: None,
             cursor_column: None,
@@ -293,6 +386,30 @@ pub fn resolve_spread(
     dialect: &Dialect,
     config: &PlanConfig,
 ) -> Result<EmbeddedResource, Error> {
+    let mut total_embeds = 0usize;
+    resolve_spread_bounded(
+        cache,
+        parent_table,
+        schema,
+        spread,
+        dialect,
+        config,
+        1,
+        &mut total_embeds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_spread_bounded(
+    cache: &SchemaCache,
+    parent_table: &Table,
+    schema: &str,
+    spread: &SpreadSelect,
+    dialect: &Dialect,
+    config: &PlanConfig,
+    depth: usize,
+    total_embeds: &mut usize,
+) -> Result<EmbeddedResource, Error> {
     // Build a temporary RelationSelect to reuse resolve_embed
     let rel_select = RelationSelect {
         name: spread.name.clone(),
@@ -301,7 +418,16 @@ pub fn resolve_spread(
         join_type: spread.join_type,
         children: spread.children.clone(),
     };
-    let mut embed = resolve_embed(cache, parent_table, schema, &rel_select, dialect, config)?;
+    let mut embed = resolve_embed_bounded(
+        cache,
+        parent_table,
+        schema,
+        &rel_select,
+        dialect,
+        config,
+        depth,
+        total_embeds,
+    )?;
 
     // Validate: spread only works on to-one relationships
     match &embed.join {
@@ -531,8 +657,14 @@ pub fn resolve_order(
 // Range resolution
 // ---------------------------------------------------------------------------
 
+/// Normalize `max_rows`: `None` or `Some(0)` means unlimited (`None`).
+pub(crate) fn effective_max_rows(max_rows: Option<u64>) -> Option<u64> {
+    max_rows.filter(|&n| n > 0)
+}
+
 /// Apply server-side limits to the range specification.
 pub fn resolve_range(range: &Option<RangeSpec>, max_rows: Option<u64>) -> ResolvedRange {
+    let max_rows = effective_max_rows(max_rows);
     match range {
         Some(r) => {
             let effective_limit = match (r.limit, max_rows) {
@@ -728,14 +860,20 @@ fn suggest_column(table: &Table, name: &str) -> Vec<String> {
 
 /// Find strings similar to `target` using Levenshtein edit distance.
 /// Returns up to `max` suggestions sorted by distance (closest first).
+/// Bounded in both input length and candidate count to prevent CPU DoS on 404/400.
 fn find_similar<'a>(
     target: &str,
     candidates: impl Iterator<Item = &'a str>,
     max: usize,
 ) -> Vec<String> {
+    if target.is_empty() || target.len() > 64 {
+        return Vec::new();
+    }
     let target_lower = target.to_lowercase();
     let max_dist = 3.max(target.len() / 2);
     let mut scored: Vec<(usize, String)> = candidates
+        .take(256)
+        .filter(|c| c.len() <= 128 && c.len().abs_diff(target.len()) <= max_dist)
         .filter_map(|c| {
             let dist = levenshtein(&target_lower, &c.to_lowercase());
             if dist <= max_dist {

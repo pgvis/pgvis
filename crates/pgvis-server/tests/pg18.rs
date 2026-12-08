@@ -26,6 +26,7 @@ async fn pg18_catalog_features_are_introspected_correctly() {
     setup_test_db(&dsn).await;
     let components = pgvis_lib::Builder::new(&dsn)
         .schemas(vec!["test".to_string()])
+        .insecure_no_auth()
         .build_components()
         .await
         .expect("failed to build components");

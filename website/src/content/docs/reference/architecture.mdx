@@ -66,7 +66,7 @@ flowchart TB
 
 ### MCP path
 
-An MCP tool call takes the same parse → plan → render → execute route, entering through the tool name instead of a URL. It never consults the data cache and always runs as `anon_role` (see [MCP authentication](/guides/mcp#authentication)): anonymous access is refused when `jwt_secret` is set without an `anon_role`, and each call is bounded by `statement_timeout_ms` plus one second.
+An MCP tool call takes the same parse → plan → render → execute route, entering through the tool name instead of a URL. Over Streamable HTTP (`/mcp`), pre-body JWT middleware authenticates callers first and propagates their verified role and claims to `ExecContext` (enforcing PostgreSQL RLS), while `Host`/`Origin` validation and bounded session limits (`BoundedSessionManager`) protect the endpoint. Stdio runs as `anon_role`. Mutations executed via MCP invalidate the shared REST data cache, and each call is bounded by `statement_timeout_ms` plus one second.
 
 ```mermaid
 flowchart TB
@@ -286,9 +286,10 @@ Opt-in streaming discovery verifies trusted endpoints, cluster identity, receivi
 
 An optional in-memory cache of read responses (`data_cache.rs`, see [arch/09](https://github.com/pgvis/pgvis/blob/main/arch/09-data-cache.md)):
 
-- Primary-key lookups are cached; list queries only with `cache_lists = true`; queries with embeds, mutations and RPCs never.
-- Key: `{role}:{pk|list}:{schema}.{table}:g{generation}:{hash}`, where `hash` is a SipHash with a random per-process key over the JWT claims, the rendered SQL and the bound parameters. Request data can't be crafted to collide with another caller's entry.
-- Invalidation is generation-based: a mutation bumps its table's generation, a volatile RPC or a schema reload bumps all.
+- Primary-key lookups are cached; list queries only with `cache_lists = true`; queries with embeds, views, replica-routed reads, mutations, and RPCs never.
+- Key: `{default|r:<role>}:{pk|list}:{schema}.{table}:g{generation}:{hmac_sha256_hex}`, using a 256-bit keyed HMAC-SHA256 with a random per-process key over the role, canonicalized JWT claims, rendered SQL, and bound parameters. Request data can't be crafted to collide with another caller's entry.
+- Memory is bounded by `max_entries`, `max_entry_bytes` (256 KiB), and `max_total_bytes` (64 MiB).
+- Invalidation is generation-based: REST, in-process, and MCP mutations bump their table's generation; a volatile RPC or monotonic schema reload bumps all.
 - The cache is bypassed entirely when a `pre_request` hook is configured, so the hook observes every request.
 
 ## Performance

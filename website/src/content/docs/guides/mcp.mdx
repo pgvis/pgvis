@@ -125,31 +125,41 @@ This omits all `create_`, `update_`, `delete_` and `call_` tools from the tool c
 Run MCP alongside the REST API on the same port:
 
 ```bash
-PGVIS_ANON_ROLE=mcp_agent pgvis --dsn "postgres://user@localhost/mydb" serve --mcp-http
+export PGVIS_DSN="postgres://authenticator@localhost/mydb?sslmode=require"
+export PGVIS_JWT_SECRET="$(cat /run/secrets/jwt_public_key.pem)"
+pgvis serve --mcp-http
 ```
 
-The MCP endpoint is available at `/mcp` using the Streamable HTTP transport protocol. `pgvis serve` binds `127.0.0.1:3000` by default (pass `--bind 0.0.0.0:3000` to expose it) and refuses to start unless `jwt_secret` and/or `anon_role` is configured, or `--insecure-no-auth` is passed.
+The MCP endpoint is available at `/mcp` using the Streamable HTTP transport protocol. `pgvis serve` binds `127.0.0.1:3000` by default and refuses to start unless `jwt_secret` and/or `anon_role` is configured (or `--insecure-no-auth` is passed).
+
+For non-loopback deployments, configure `[mcp]` in `pgvis.toml` (or `PGVIS_MCP__*` env vars) to set `allowed_hosts`, `allowed_origins`, `max_sessions` (default `256`), and `session_idle_timeout_secs` (default `120`). Strict `Origin` validation is enabled by default to block cross-origin browser requests while still allowing non-browser MCP clients that omit `Origin`.
 
 ## Authentication
 
-MCP has no token-passing mechanism in pgvis today, on either transport: tool calls never carry a JWT, and the `/mcp` endpoint does not read the `Authorization` header. Every tool call therefore runs as an anonymous caller:
+### Streamable HTTP (`/mcp`)
 
-| Configuration | What MCP tool calls run as |
-|---------------|----------------------------|
-| `anon_role` set | `role` set to `anon_role` for the transaction, no JWT claims |
-| `jwt_secret` set, no `anon_role` | Refused — every tool returns `PGRST302` (anonymous access disabled) |
-| Neither set | The DSN's own role (often the table owner, bypassing RLS) |
+`/mcp` runs behind the **same pre-body JWT authentication middleware as REST**:
 
-So give the agent its own database role with exactly the grants and RLS policies it should have, and set it as `anon_role` (config file, `PGVIS_ANON_ROLE`, or `Config::anon_role` when embedding):
+| Configuration | Request without token | Request with valid `Authorization: Bearer <jwt>` |
+|---------------|-----------------------|-------------------------------------------------|
+| `jwt_secret` set, no `anon_role` | Rejected with `401` before session creation | Runs every tool call and `pubsub_publish` as the JWT's `role` claim + `request.jwt.claims` (enforcing PostgreSQL RLS) |
+| `jwt_secret` + `anon_role` | Runs as `anon_role` (no claims) | Runs as the JWT's `role` claim + `request.jwt.claims` |
+| No `jwt_secret`, `anon_role` set | Runs as `anon_role` | Token not checked; runs as `anon_role` |
+
+Malformed `Authorization` headers always receive `401` (never falling back to `anon_role`).
+
+### Stdio (`pgvis mcp`)
+
+The stdio transport has no per-request token header — it is launched locally by a trusted host (such as Claude Desktop). Always set a least-privilege `PGVIS_ANON_ROLE` (and `--read-only` when mutations are not needed) so the agent never executes as the DSN's login role:
 
 ```sql
 CREATE ROLE mcp_agent NOLOGIN;
-GRANT mcp_agent TO authenticator;           -- the DSN's login role
-GRANT USAGE ON SCHEMA public TO mcp_agent;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO mcp_agent;
+GRANT mcp_agent TO authenticator;           -- the DSN's NOINHERIT login role
+GRANT USAGE ON SCHEMA api TO mcp_agent;
+GRANT SELECT ON ALL TABLES IN SCHEMA api TO mcp_agent;
 ```
 
-Note that the `pgvis mcp` subcommand does not apply `serve`'s refusal to start without auth: with neither `jwt_secret` nor `anon_role` it runs every call as the DSN's role. For the HTTP transport, anyone who can reach `/mcp` gets the `anon_role`'s access — keep it on loopback or put an authenticating proxy in front of it.
+If `jwt_secret` is configured without `anon_role`, stdio tool calls and metadata listing are refused before tool-name parsing (`PGRST302`).
 
 ## Discovery Resources
 
@@ -357,29 +367,37 @@ Or serve MCP alongside REST on HTTP:
 
 ```rust
 use pgvis_lib::Builder;
+use pgvis_lib::pgvis_core::Config;
 
-let router = Builder::new("postgres://localhost/mydb")
+let config = Config {
+    schemas: vec!["api".into()],
+    jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+    ..Default::default()
+};
+
+let router = Builder::new(std::env::var("PGVIS_DSN")?)
+    .config(config)
     .with_mcp_http()
     .build()
     .await?;
 
-// Router now serves REST at /api/... AND MCP at /mcp
+// Router serves REST at /api/... AND JWT-authenticated MCP at /mcp
 let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
 axum::serve(listener, router).await?;
 ```
 
-The library does not refuse to start without auth the way `pgvis serve` does: set `anon_role` in the `Config` you pass to `.config(...)`, or MCP calls run as the DSN's role.
+`Builder::build()` refuses to construct an HTTP router without `jwt_secret` or `anon_role` unless `.insecure_no_auth()` is called explicitly. Mutations executed via MCP also invalidate the shared REST in-memory data cache.
 
 ## Pub/Sub Tools
 
-When pub/sub is enabled (`pubsub.enabled = true` in config) on a Postgres database, the Streamable HTTP endpoint (`serve --mcp-http` / `with_mcp_http()`) gets two additional tools. The stdio server (`pgvis mcp` / `build_mcp_server()`) does not attach a pub/sub backend, so it never lists them.
+When pub/sub is enabled (`pubsub.enabled = true` in config) on a Postgres database, the Streamable HTTP endpoint (`serve --mcp-http` / `with_mcp_http()`) exposes pub/sub tools. The stdio server (`pgvis mcp` / `build_mcp_server()`) does not attach a pub/sub backend, so it never lists them.
 
 | Tool | Purpose |
 |------|---------|
-| `pubsub_publish` | Publish a message to a named channel |
-| `pubsub_channels` | List the channels this instance is listening on |
+| `pubsub_publish` | Publish a message to a named channel (omitted/refused when `read_only = true`) |
+| `pubsub_channels` | List active channels on this instance (omitted/refused when `authorize_function` is set unless `diagnostics_enabled = true`) |
 
-`pubsub_publish` runs as the `anon_role`, goes through `pubsub.authorize_function` (with `op = 'publish'`) when one is configured, and is refused in read-only mode.
+`pubsub_publish` runs under the caller's verified JWT role and claims (or `anon_role`), goes through `pubsub.authorize_function` (with `op = 'publish'`) when configured, and is refused in read-only mode.
 
 ### Example: Publishing from an agent
 

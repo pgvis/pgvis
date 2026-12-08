@@ -124,6 +124,15 @@ pub(crate) async fn execute_query_mode(
     params: &[Value],
     mode: ReadMode,
 ) -> (Result<QueryResult, Error>, bool) {
+    // Reject `"none"` (PostgreSQL's RESET ROLE sentinel) and malformed role names
+    // before touching the database so a crafted/default role claim can never
+    // silently reset to the pool's privileged session_user.
+    if let Some(role) = &ctx.role {
+        if let Err(err) = pgvis_core::backend::validate_role_name(role) {
+            return (Err(err), true);
+        }
+    }
+
     let settings = collect_guc_settings(ctx);
     let setup_sql = set_config_sql(settings.len());
     let setup_params: Vec<(&(dyn ToSql + Sync), Type)> = settings
@@ -139,18 +148,14 @@ pub(crate) async fn execute_query_mode(
         .map(|p| (p as &(dyn ToSql + Sync), Type::UNKNOWN))
         .collect();
 
+    let begin_sql = begin_statement(mode, ctx.isolation_level);
+
     // `join!` polls the futures in order; each sends its request on its first
     // poll, so all four go out in one flight, in this order. After a failure
     // the server rejects the rest of the transaction, so the first error is
     // the real one.
     let (begin, setup, pre_request, main) = futures::join!(
-        client.batch_execute(match mode {
-            ReadMode::Writer => "BEGIN",
-            ReadMode::ReadOnly => "BEGIN READ ONLY",
-            // A promoted endpoint may retain pooled sessions and its replay LSN.
-            // Fail the transaction before the request executes; never replay it.
-            ReadMode::Standby => "BEGIN READ ONLY; SELECT 1 OPERATOR(pg_catalog./) pg_catalog.pg_is_in_recovery()::pg_catalog.int4",
-        }),
+        client.batch_execute(&begin_sql),
         async {
             match &setup_sql {
                 Some(sql) => client.query_typed(sql, &setup_params).await.map(drop),
@@ -204,6 +209,34 @@ pub(crate) async fn execute_query_mode(
     (decoded, tx_ended_cleanly)
 }
 
+/// Build the opening `BEGIN` batch. Always issues `RESET ROLE` right after
+/// `BEGIN` (zero extra round trips) so any session-scoped `SET ROLE` leaked by
+/// a prior pooled transaction cannot poison subsequent role switching.
+fn begin_statement(
+    mode: ReadMode,
+    isolation: Option<pgvis_core::cache::IsolationLevel>,
+) -> String {
+    let iso = match isolation {
+        Some(pgvis_core::cache::IsolationLevel::ReadCommitted) => {
+            " ISOLATION LEVEL READ COMMITTED"
+        }
+        Some(pgvis_core::cache::IsolationLevel::RepeatableRead) => {
+            " ISOLATION LEVEL REPEATABLE READ"
+        }
+        Some(pgvis_core::cache::IsolationLevel::Serializable) => " ISOLATION LEVEL SERIALIZABLE",
+        None => "",
+    };
+    match mode {
+        ReadMode::Writer => format!("BEGIN{iso}; RESET ROLE"),
+        ReadMode::ReadOnly => format!("BEGIN{iso} READ ONLY; RESET ROLE"),
+        // A promoted endpoint may retain pooled sessions and its replay LSN.
+        // Fail the transaction before the request executes; never replay it.
+        ReadMode::Standby => format!(
+            "BEGIN{iso} READ ONLY; RESET ROLE; SELECT 1 OPERATOR(pg_catalog./) pg_catalog.pg_is_in_recovery()::pg_catalog.int4"
+        ),
+    }
+}
+
 /// `SELECT set_config($1, $2, true), set_config($3, $4, true), …` for `n`
 /// settings: one statement instead of one round trip per GUC.
 fn set_config_sql(n: usize) -> Option<String> {
@@ -211,7 +244,13 @@ fn set_config_sql(n: usize) -> Option<String> {
         return None;
     }
     let calls: Vec<String> = (0..n)
-        .map(|i| format!("set_config(${}, ${}, true)", 2 * i + 1, 2 * i + 2))
+        .map(|i| {
+            format!(
+                "pg_catalog.set_config(${}, ${}, true)",
+                2 * i + 1,
+                2 * i + 2
+            )
+        })
         .collect();
     Some(format!("SELECT {}", calls.join(", ")))
 }
@@ -231,22 +270,53 @@ fn pre_request_sql(name: &str) -> String {
 /// (local to the transaction, like `SET LOCAL`).
 ///
 /// - `role` first, so the later settings run under the target role.
-/// - `request.jwt.claims`: every claim as one JSON value, as current PostgREST
-///   does. (Per-claim `request.jwt.claim.<key>` GUCs are no longer set.)
-/// - `statement_timeout` last.
+/// - `request.jwt.claims`, `response.status`, and `response.headers` are always
+///   reset/set locally so session-scoped values set by an earlier pooled
+///   transaction can never bleed across requests.
+/// - `search_path` (when configured) always puts `pg_catalog` first and never
+///   places `pg_temp` ahead of configured schemas.
+/// - `TimeZone` (when requested via `Prefer: timezone=...`).
+/// - `statement_timeout` last (omitted for `None` or `Some(0)` so database/role
+///   defaults are preserved rather than overwritten with `0ms`).
 fn collect_guc_settings(ctx: &ExecContext) -> Vec<(String, String)> {
     let mut settings: Vec<(String, String)> = Vec::new();
 
-    // role — a GUC like any other; set_config validates it as a role name.
+    // role — a GUC like any other; set_config validates it as a role name
+    // (and execute_query_mode rejects `"none"` up front).
     if let Some(role) = &ctx.role {
         settings.push(("role".to_string(), role.clone()));
     }
 
-    if let Some(claims) = &ctx.claims {
-        settings.push(("request.jwt.claims".to_string(), claims.to_string()));
+    // Always set/clear request.jwt.claims and response.* GUCs so a prior
+    // session-scoped SET on a pooled connection cannot leak across tenants.
+    let claims_str = ctx
+        .claims
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    settings.push(("request.jwt.claims".to_string(), claims_str));
+    settings.push(("response.status".to_string(), String::new()));
+    settings.push(("response.headers".to_string(), String::new()));
+
+    if !ctx.search_path.is_empty() {
+        let mut parts = Vec::with_capacity(ctx.search_path.len() + 1);
+        parts.push("pg_catalog".to_string());
+        for schema in &ctx.search_path {
+            if !schema.is_empty()
+                && !schema.eq_ignore_ascii_case("pg_temp")
+                && !schema.eq_ignore_ascii_case("pg_catalog")
+            {
+                parts.push(quote_ident(schema));
+            }
+        }
+        settings.push(("search_path".to_string(), parts.join(", ")));
     }
 
-    if let Some(timeout_ms) = ctx.statement_timeout {
+    if let Some(tz) = &ctx.timezone {
+        settings.push(("TimeZone".to_string(), tz.clone()));
+    }
+
+    if let Some(timeout_ms) = ctx.statement_timeout.filter(|&ms| ms > 0) {
         settings.push(("statement_timeout".to_string(), format!("{timeout_ms}ms")));
     }
 
@@ -505,9 +575,14 @@ mod tests {
     }
 
     #[test]
-    fn collect_guc_settings_empty() {
+    fn collect_guc_settings_clears_cross_request_gucs() {
         let ctx = ExecContext::default();
-        assert!(collect_guc_settings(&ctx).is_empty());
+        let settings = collect_guc_settings(&ctx);
+        assert_eq!(guc(&settings, "request.jwt.claims"), Some(""));
+        assert_eq!(guc(&settings, "response.status"), Some(""));
+        assert_eq!(guc(&settings, "response.headers"), Some(""));
+        assert_eq!(guc(&settings, "role"), None);
+        assert_eq!(guc(&settings, "statement_timeout"), None);
     }
 
     #[test]
@@ -573,6 +648,7 @@ mod tests {
             raw_body: false,
             max_affected: None,
             single_row: false,
+            ..Default::default()
         };
         let settings = collect_guc_settings(&ctx);
         // role must come first so subsequent settings run under the target role.
@@ -621,7 +697,7 @@ mod tests {
         assert_eq!(set_config_sql(0), None);
         assert_eq!(
             set_config_sql(2).unwrap(),
-            "SELECT set_config($1, $2, true), set_config($3, $4, true)"
+            "SELECT pg_catalog.set_config($1, $2, true), pg_catalog.set_config($3, $4, true)"
         );
     }
 

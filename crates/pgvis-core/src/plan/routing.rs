@@ -155,7 +155,15 @@ mod tests {
             for method in [RequestMethod::Get, RequestMethod::Post] {
                 let mut req = request("f", true);
                 req.method = method;
-                let plan = plan_request(&req, &cache, &POSTGRES, &Config::default()).unwrap();
+                let res = plan_request(&req, &cache, &POSTGRES, &Config::default());
+                if method == RequestMethod::Get && volatility == Volatility::Volatile {
+                    assert!(
+                        res.is_err(),
+                        "GET on a volatile function must be rejected during planning"
+                    );
+                    continue;
+                }
+                let plan = res.unwrap();
                 assert_eq!(
                     replica_read_eligible(&plan, &cache),
                     volatility != Volatility::Volatile

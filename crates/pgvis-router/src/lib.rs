@@ -49,4 +49,8 @@ pub mod routing;
 
 pub use data_cache::{CacheStats, DataCache};
 pub use pubsub::{PubSubHub, build_pubsub_router};
-pub use routing::{AppState, CallerIdentity, build_app, build_router};
+pub use routing::{
+    AppState, CallerIdentity, JwtAuthState, VerifiedAuth, build_app, build_cors_layer,
+    build_router, jwt_auth_middleware, jwt_config_auth_middleware, jwt_middleware_state,
+    verify_http_jwt,
+};

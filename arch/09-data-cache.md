@@ -65,12 +65,14 @@ cacheability and returns `Some(key)` or `None`:
 
 | Query shape | Cached? |
 | ------------- | --------- |
-| PK lookup — every primary-key column filtered with `eq` (non-negated, single value) | Always (when cache enabled) |
+| PK lookup — every primary-key column filtered with `eq` (non-negated, single value, empty JSON path) | Always (when cache enabled) |
 | List / collection query | Only when `cache_lists = true` |
-| Any query with embeds | Never |
+| Any query with embeds or against a view | Never |
+| Reads routed to a read replica | Never stored (prevents pinning lagging replica rows) |
 | Mutations (`POST`/`PATCH`/`PUT`/`DELETE`), RPC | Never read-cached |
 | Any read while `pre_request` is configured | Never (the hook must see every request) |
 | Read result with a database-supplied status or headers | Never stored (custom status, cookies and cache directives must not disappear on a hit) |
+| Response body exceeding `max_entry_bytes` or `max_total_bytes` | Served live, not stored |
 
 Embeds are excluded because a join pulls rows from multiple tables; only the
 top-level table is tracked.
@@ -92,21 +94,21 @@ The PK-vs-list distinction decides *cacheability* only — it is **not** the key
 Every cacheable read gets the same key form:
 
 ```text
-{role}:{pk|list}:{schema}.{table}:g{generation}:{hash}
+{default|r:<role>}:{pk|list}:{schema}.{table}:g{generation}:{hmac_sha256_hex}
 ```
 
 where `generation` is the table's generation counter plus the global one
 (`table_generation()`; the table counter is bumped by writes to that table, the
-global one by volatile RPCs and schema reloads), and `hash` is a 64-bit keyed
-SipHash (random per-process key) of, in order:
+global one by volatile RPCs and schema reloads), and `hmac_sha256_hex` is a
+256-bit keyed HMAC-SHA256 (random per-process 32-byte key) over domain-separated,
+length-prefixed:
 
-1. the JWT **claims** (streamed directly from the `serde_json::Value` tree
-   without allocating an intermediate String), then
-2. the **rendered SQL**, then
-3. the **bound parameters** (also streamed from the Value tree).
+1. the optional **role** (distinguishing `None` / `"default"` from `Some("anon")` / `"r:anon"`),
+2. the canonicalized JWT **claims** (object keys sorted, tagged by JSON type),
+3. the **rendered SQL**, and
+4. the **bound parameters** (length-prefixed and tagged).
 
-`role` is the resolved DB role (or `"anon"`) and prefixes the key, so different
-roles never collide. Folding claims into the hash means two users sharing a role
+Folding claims into the 256-bit MAC means two users sharing a role
 but differing in identity (e.g. `sub`) get **distinct** entries — a hit never
 serves one user's RLS-filtered rows to another. Folding the rendered SQL +
 params in means the same PK requested with a different `select`, an extra
@@ -116,17 +118,16 @@ counter means a write automatically causes subsequent reads to compute a
 different key — a cache miss — without needing to scan or clear the store.
 (The `pk`/`list` label is purely for readability when inspecting keys.)
 
-### Hashing strategy
+### Hashing & memory bounding
 
-The hash is SipHash keyed with a random per-process key (`std::hash::RandomState`,
-held by the `DataCache`). The hashed inputs include request data (bound
-parameters, claims), so an unkeyed hash such as FNV would let a caller construct
-inputs whose key collides with another caller's entry and read or plant it; with
-a secret key that can't be targeted.
-The `hash_json_value()` helper walks the JSON value tree recursively, feeding
-type-discriminant tags and raw bytes directly into the hasher, avoiding
-the allocation that a `claims.to_string()` + `DefaultHasher` approach would
-incur on every cacheable read.
+Keys use a 256-bit per-process keyed `Hmac<Sha256>` (not 64-bit SipHash) so
+attacker-controlled request inputs cannot practically collide with another
+tenant's entry. Memory is bounded by both `max_entries` and live byte budgets
+(`max_entry_bytes`, default 256 KiB; `max_total_bytes`, default 64 MiB) tracked
+via an `Arc<ByteLease>` drop guard on every `CachedEntry`. `sync_schema()` uses
+monotonic `fetch_max` so concurrent in-flight requests holding an older schema
+snapshot never roll back `schema_stamp` or cache stale entries. MCP mutations
+on the same `Builder` instance also invalidate the shared REST `DataCache`.
 
 ## Invalidation model
 

@@ -85,7 +85,7 @@ pub async fn load_schema_cache(
         .await
         .map_err(|e| Error::Introspection(format!("failed to begin introspection tx: {e}")))?;
 
-    tx.batch_execute("SET LOCAL search_path = ''")
+    tx.batch_execute("SET LOCAL search_path = ''; SET LOCAL statement_timeout = '30000ms'")
         .await
         .map_err(|e| Error::Introspection(format!("failed to set search_path: {e}")))?;
 

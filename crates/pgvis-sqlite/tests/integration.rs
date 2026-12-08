@@ -595,3 +595,54 @@ async fn test_dialect_is_sqlite() {
     assert!(!dialect.supports_regex_match);
     assert!(!dialect.supports_range_ops);
 }
+
+#[tokio::test]
+async fn test_sqlite_statement_timeout_interrupts_runaway_query() {
+    let backend = setup_backend().await;
+    let ctx = ExecContext {
+        statement_timeout: Some(50),
+        ..Default::default()
+    };
+    let res = backend
+        .execute(
+            &ctx,
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT sum(x) FROM cnt",
+            &[],
+        )
+        .await;
+    let err = res.expect_err("runaway SQLite query must be interrupted");
+    assert_eq!(err.http_status(), 504, "expected 504 timeout, got: {err:?}");
+}
+
+#[tokio::test]
+async fn test_sqlite_text_column_with_json_syntax_stays_string() {
+    let backend = setup_backend().await;
+    let write_ctx = ExecContext {
+        is_mutation: true,
+        ..Default::default()
+    };
+    backend
+        .execute(
+            &write_ctx,
+            "INSERT INTO items (name, price, description) VALUES (?1, ?2, ?3)",
+            &[
+                serde_json::json!(r#"{"not":"parsed"}"#),
+                serde_json::json!(1.23),
+                serde_json::json!("[literal]"),
+            ],
+        )
+        .await
+        .unwrap();
+    let res = backend
+        .execute(
+            &ExecContext::default(),
+            "SELECT name, description FROM items WHERE price = ?1",
+            &[serde_json::json!(1.23)],
+        )
+        .await
+        .unwrap();
+    let row = &res.body.as_array().unwrap()[0];
+    assert!(row["name"].is_string(), "TEXT column must stay a string, got: {row}");
+    assert_eq!(row["name"], r#"{"not":"parsed"}"#);
+    assert_eq!(row["description"], "[literal]");
+}

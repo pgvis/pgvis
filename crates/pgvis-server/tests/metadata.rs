@@ -26,7 +26,23 @@ fn token(role: &str) -> String {
 #[tokio::test]
 async fn the_cache_endpoint_reports_pool_occupancy() {
     setup_test_db(&test_dsn()).await;
-    let server = PgvisServer::start(&test_dsn(), "test").await;
+    // Diagnostics are disabled by default so internal pool/cache stats are not exposed.
+    let default_server = PgvisServer::start(&test_dsn(), "test").await;
+    assert_eq!(
+        default_server.get("/pgvis/cache").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        default_server.get("/healthz").await.status(),
+        StatusCode::OK
+    );
+
+    let config = pgvis_core::Config {
+        schemas: vec!["test".to_string()],
+        diagnostics_enabled: true,
+        ..Default::default()
+    };
+    let server = PgvisServer::start_with_config(&test_dsn(), config).await;
     // Open at least one pooled connection.
     assert!(
         server
@@ -54,6 +70,7 @@ async fn metadata_needs_auth_when_the_data_api_does() {
     let config = pgvis_core::Config {
         schemas: vec!["test".to_string()],
         jwt_secret: Some(SECRET.to_string()),
+        diagnostics_enabled: true,
         ..Default::default()
     };
     let server = PgvisServer::start_with_config(&test_dsn(), config).await;

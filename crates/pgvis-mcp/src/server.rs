@@ -40,10 +40,10 @@ use pgvis_core::pubsub::PubSubBackend;
 use pgvis_core::{Config, Dialect, SchemaCache};
 
 use crate::tools::{
-    anonymous_exec_context, build_mcp_resources, build_mcp_tools, handle_tool_call,
-    require_anonymous_access,
+    CacheInvalidator, build_mcp_resources, build_mcp_tools, caller_exec_context,
+    check_caller_access, handle_tool_call_with_auth,
 };
-use crate::types::{McpToolCall, McpToolResult};
+use crate::types::{McpCallerAuth, McpToolCall, McpToolResult};
 
 // ---------------------------------------------------------------------------
 // McpServer
@@ -69,6 +69,8 @@ pub struct McpServer {
     pub backend: Arc<dyn Backend>,
     /// Optional pub/sub backend for publish operations via MCP tools.
     pub pubsub: Option<Arc<dyn PubSubBackend>>,
+    /// Optional REST data-cache invalidator so MCP mutations keep REST reads fresh.
+    cache_invalidator: Option<Arc<dyn CacheInvalidator>>,
     lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -89,6 +91,7 @@ impl McpServer {
             dialect,
             backend,
             pubsub: None,
+            cache_invalidator: None,
             lifetime_guard: None,
         }
     }
@@ -100,8 +103,25 @@ impl McpServer {
         self
     }
 
-    fn require_metadata_access(&self) -> Result<(), rmcp::ErrorData> {
-        require_anonymous_access(&self.config)
+    /// Attach a REST data-cache invalidator so MCP mutations invalidate cached reads.
+    pub fn with_cache_invalidator(mut self, invalidator: Arc<dyn CacheInvalidator>) -> Self {
+        self.cache_invalidator = Some(invalidator);
+        self
+    }
+
+    fn extract_caller(context: &RequestContext<RoleServer>) -> Option<McpCallerAuth> {
+        context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<McpCallerAuth>())
+            .cloned()
+    }
+
+    fn require_metadata_access(
+        &self,
+        caller: Option<&McpCallerAuth>,
+    ) -> Result<(), rmcp::ErrorData> {
+        check_caller_access(&self.config, caller)
             .map_err(|_| rmcp::ErrorData::invalid_request("Anonymous access is disabled", None))
     }
 
@@ -139,11 +159,12 @@ impl ServerHandler for McpServer {
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_
     {
         async move {
-            self.require_metadata_access()?;
+            let caller = Self::extract_caller(&context);
+            self.require_metadata_access(caller.as_ref())?;
             let cache = self.cache.load();
             let tools = build_mcp_tools(&cache, &self.config);
 
@@ -159,33 +180,39 @@ impl ServerHandler for McpServer {
 
             // Add pub/sub tools if backend is available
             if self.pubsub.is_some() && self.config.pubsub.enabled {
-                rmcp_tools.push(Tool::new(
-                    "pubsub_publish",
-                    "Publish a message to a pub/sub channel. The message is delivered to all subscribers on this channel across all connected pgvis instances.",
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "channel": {
-                                "type": "string",
-                                "description": "The channel name to publish to (e.g. 'orders.new', 'chat.room1')"
+                if !self.config.read_only {
+                    rmcp_tools.push(Tool::new(
+                        "pubsub_publish",
+                        "Publish a message to a pub/sub channel. The message is delivered to all subscribers on this channel across all connected pgvis instances.",
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": {
+                                "channel": {
+                                    "type": "string",
+                                    "description": "The channel name to publish to (e.g. 'orders.new', 'chat.room1')"
+                                },
+                                "payload": {
+                                    "type": "string",
+                                    "description": "The message payload (UTF-8, max ~7500 bytes). Can be JSON or plain text."
+                                }
                             },
-                            "payload": {
-                                "type": "string",
-                                "description": "The message payload (UTF-8, max ~7500 bytes). Can be JSON or plain text."
-                            }
-                        },
-                        "required": ["channel", "payload"]
-                    }).as_object().cloned().unwrap_or_default(),
-                ));
+                            "required": ["channel", "payload"]
+                        }).as_object().cloned().unwrap_or_default(),
+                    ));
+                }
 
-                rmcp_tools.push(Tool::new(
-                    "pubsub_channels",
-                    "List currently active pub/sub channels (channels with at least one subscriber on this instance).",
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": {}
-                    }).as_object().cloned().unwrap_or_default(),
-                ));
+                if self.config.pubsub.authorize_function.is_none()
+                    || self.config.diagnostics_enabled
+                {
+                    rmcp_tools.push(Tool::new(
+                        "pubsub_channels",
+                        "List currently active pub/sub channels (channels with at least one subscriber on this instance).",
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": {}
+                        }).as_object().cloned().unwrap_or_default(),
+                    ));
+                }
             }
 
             Ok(ListToolsResult::with_all_items(rmcp_tools))
@@ -195,16 +222,23 @@ impl ServerHandler for McpServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + '_
     {
         async move {
+            let caller = Self::extract_caller(&context);
+            // Authenticate FIRST before dispatching to any tool handler so
+            // unauthenticated callers cannot probe enabled tools/features.
+            if let Err(denied) = check_caller_access(&self.config, caller.as_ref()) {
+                return Ok(into_call_tool_result(denied).into());
+            }
+
             let tool_name = request.name.to_string();
 
             // Handle pub/sub tools
             if tool_name == "pubsub_publish" || tool_name == "pubsub_channels" {
                 return self
-                    .handle_pubsub_tool(&tool_name, &request.arguments)
+                    .handle_pubsub_tool(&tool_name, &request.arguments, caller.as_ref())
                     .await
                     .map(Into::into);
             }
@@ -222,8 +256,16 @@ impl ServerHandler for McpServer {
                 arguments,
             };
 
-            let result =
-                handle_tool_call(&call, &cache, &self.dialect, &self.config, &*self.backend).await;
+            let result = handle_tool_call_with_auth(
+                &call,
+                &cache,
+                &self.dialect,
+                &self.config,
+                &*self.backend,
+                caller.as_ref(),
+                self.cache_invalidator.as_deref(),
+            )
+            .await;
 
             Ok(into_call_tool_result(result).into())
         }
@@ -232,11 +274,12 @@ impl ServerHandler for McpServer {
     fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, rmcp::ErrorData>> + Send + '_
     {
         async move {
-            self.require_metadata_access()?;
+            let caller = Self::extract_caller(&context);
+            self.require_metadata_access(caller.as_ref())?;
             let cache = self.cache.load();
             let resources = build_mcp_resources(&cache, &self.config);
 
@@ -256,11 +299,12 @@ impl ServerHandler for McpServer {
     fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ReadResourceResponse, rmcp::ErrorData>> + Send + '_
     {
         async move {
-            self.require_metadata_access()?;
+            let caller = Self::extract_caller(&context);
+            self.require_metadata_access(caller.as_ref())?;
             let cache = self.cache.load();
             let uri = request.uri.as_str();
 
@@ -273,7 +317,14 @@ impl ServerHandler for McpServer {
                     let schema = uri
                         .strip_prefix("pgvis://")
                         .and_then(|s| s.strip_suffix("/schema"))
-                        .unwrap_or("public");
+                        .unwrap_or("");
+                    if !self.config.schemas.iter().any(|s| s == schema) {
+                        return Err(rmcp::ErrorData::new(
+                            rmcp::model::ErrorCode::INVALID_PARAMS,
+                            format!("Schema '{schema}' is not exposed"),
+                            None,
+                        ));
+                    }
 
                     let tables: Vec<&str> = cache
                         .tables
@@ -298,8 +349,15 @@ impl ServerHandler for McpServer {
                     let parts: Vec<&str> = path.splitn(2, '/').collect();
                     let (schema, table) = match parts.as_slice() {
                         [s, t] => (*s, *t),
-                        _ => ("public", path),
+                        _ => (self.config.routing.default_schema.as_str(), path),
                     };
+                    if !self.config.schemas.iter().any(|s| s == schema) {
+                        return Err(rmcp::ErrorData::new(
+                            rmcp::model::ErrorCode::INVALID_PARAMS,
+                            format!("Schema '{schema}' is not exposed"),
+                            None,
+                        ));
+                    }
 
                     let columns: Vec<serde_json::Value> = cache
                         .tables
@@ -346,7 +404,13 @@ impl McpServer {
         &self,
         tool_name: &str,
         arguments: &Option<serde_json::Map<String, serde_json::Value>>,
+        caller: Option<&McpCallerAuth>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        // Same auth guard as every other tool, checked first.
+        if let Err(denied) = check_caller_access(&self.config, caller) {
+            return Ok(into_call_tool_result(denied));
+        }
+
         // Gate the CALL path on the same condition as tool *listing*
         // (`pubsub.is_some() && config.pubsub.enabled`). Checking only
         // `pubsub.is_some()` would let a client invoke these tools even when
@@ -362,16 +426,11 @@ impl McpServer {
 
         // Publishing is a side effect; a --read-only MCP server must reject it,
         // mirroring how table/RPC mutations are refused. Listing channels is a
-        // read and stays allowed.
+        // read and stays allowed (unless gated by authorize_function).
         if tool_name == "pubsub_publish" && self.config.read_only {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "MCP server is read-only; publishing is not permitted",
             )]));
-        }
-
-        // Same anonymous-access guard as every other tool.
-        if let Err(denied) = require_anonymous_access(&self.config) {
-            return Ok(into_call_tool_result(denied));
         }
 
         match tool_name {
@@ -393,8 +452,8 @@ impl McpServer {
                 }
 
                 // Validates, runs the authorize function, and NOTIFYs as the
-                // MCP caller's role — the same path as REST publish.
-                let ctx = anonymous_exec_context(&self.config, true);
+                // MCP caller's verified role/claims — the same path as REST publish.
+                let ctx = caller_exec_context(&self.config, caller, true);
                 match pgvis_core::pubsub::publish(
                     &*self.backend,
                     &ctx,
@@ -412,12 +471,22 @@ impl McpServer {
                         })
                         .to_string(),
                     )])),
-                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                        e.to_string(),
-                    )])),
+                    Err(e) => Ok(into_call_tool_result(
+                        McpToolResult::from_core_error_with_verbosity(
+                            &e,
+                            self.config.verbose_errors,
+                        ),
+                    )),
                 }
             }
             "pubsub_channels" => {
+                if self.config.pubsub.authorize_function.is_some()
+                    && !self.config.diagnostics_enabled
+                {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "Pub/sub channel listing is disabled when authorize_function is configured",
+                    )]));
+                }
                 let channels = pubsub.active_channels().await;
                 let result = serde_json::json!({
                     "channels": channels,

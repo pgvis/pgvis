@@ -28,13 +28,23 @@ The `pgvis-lib` crate includes all backends and MCP by default. Feature flags:
 
 ## Quick Start: REST Router
 
+`Builder::build()` and `Builder::build_components()` **fail closed** when neither `jwt_secret` nor `anon_role` is configured, preventing accidental deployments where every HTTP request runs as the DSN's connection role. Configure authentication in `Config` (or call `.insecure_no_auth()` explicitly for local development or when an outer router enforces authentication):
+
 ```rust
 use pgvis_lib::Builder;
+use pgvis_lib::pgvis_core::Config;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let router = Builder::new("postgres://localhost/mydb")
-        .schemas(vec!["public"])
+    let config = Config {
+        schemas: vec!["api".into()],
+        jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+        anon_role: Some("web_anon".into()),
+        ..Default::default()
+    };
+
+    let router = Builder::new(std::env::var("PGVIS_DSN")?)
+        .config(config)
         .build()
         .await?;
 
@@ -44,22 +54,29 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-With no `jwt_secret` and no `anon_role` configured, every request runs as the DSN's own role — see [Authentication](#authentication) before exposing the router.
+See [Authentication](#authentication) and the [Production Security & Hardening guide](/guides/security) before exposing the router.
 
 ## REST + MCP (Streamable HTTP)
 
 ```rust
 use pgvis_lib::Builder;
+use pgvis_lib::pgvis_core::Config;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let router = Builder::new("postgres://localhost/mydb")
-        .schemas(vec!["public", "analytics"])
+    let config = Config {
+        schemas: vec!["api".into(), "analytics".into()],
+        jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+        ..Default::default()
+    };
+
+    let router = Builder::new(std::env::var("PGVIS_DSN")?)
+        .config(config)
         .with_mcp_http()
         .build()
         .await?;
 
-    // Serves REST at /api/{schema}/{table} AND MCP at /mcp
+    // Serves REST at /api/{schema}/{table} AND JWT-authenticated MCP at /mcp
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     axum::serve(listener, router).await?;
     Ok(())
@@ -96,13 +113,15 @@ The backend is auto-detected from the DSN:
 ```rust
 use pgvis_lib::Builder;
 
-// File-based SQLite
+// File-based SQLite (explicit opt-in since SQLite has no roles)
 let router = Builder::new("sqlite:./mydata.db")
+    .insecure_no_auth()
     .build()
     .await?;
 
 // In-memory SQLite (useful for testing)
 let router = Builder::new("sqlite::memory:")
+    .insecure_no_auth()
     .build()
     .await?;
 ```
@@ -119,8 +138,9 @@ let config = Config {
     schemas: vec!["public".into(), "api".into()],
     max_rows: Some(1000),
     statement_timeout_ms: Some(10_000),
-    jwt_secret: Some("my-secret-key".into()),
+    jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?), // >= 32 bytes for HS* or PEM public key
     jwt_algo: JwtAlgorithm::HS256,
+    jwt_aud: Some("my-api".into()),
     anon_role: Some("web_anon".into()),
     aggregates_enabled: true,
     read_only: false,
@@ -148,13 +168,13 @@ The router authenticates HTTP requests from the `Config` you pass in:
 | `jwt_secret` + `anon_role` | Runs as `anon_role` | Runs as the token's role claim (`role_claim_key`), or `anon_role` if it has none |
 | `jwt_secret`, no `anon_role` | `401` | Runs as the token's role claim; a token without one is `401` rather than falling back to the DSN's role |
 
-`jwt_aud` (when set) rejects tokens minted for another audience, and `nbf` is honoured. The verified claims are available to SQL as one GUC, `request.jwt.claims` — pgvis no longer sets per-claim `request.jwt.claim.<key>` settings:
+`jwt_require_exp` (default `true`), `jwt_aud`, `jwt_iss`, `allowed_roles`, and `nbf` are enforced automatically, and `role = "none"` is always rejected. Verified claims are available to SQL as one GUC, `request.jwt.claims`:
 
 ```sql
-current_setting('request.jwt.claims', true)::json->>'sub'
+nullif(current_setting('request.jwt.claims', true), '')::json->>'sub'
 ```
 
-The `pgvis serve` binary refuses to start with neither `jwt_secret` nor `anon_role` unless `--insecure-no-auth` is passed, and rejects unknown config-file keys. The library does neither: it is up to you to configure auth, or to put your own authentication in front of the router and call pgvis [in-process](#calling-functions-rpc-in-process) with an explicit `CallerIdentity`.
+Both `pgvis serve` and `pgvis_lib::Builder` refuse to build an HTTP router when neither `jwt_secret` nor `anon_role` is configured unless you explicitly opt in (`--insecure-no-auth` or `.insecure_no_auth()`). When embedding pgvis behind your own authentication middleware (e.g., session cookies or superadmin guards), call `.insecure_no_auth()` or construct `pgvis_router::AppState::new` directly and call pgvis [in-process](#calling-functions-rpc-in-process) with an explicit `CallerIdentity`.
 
 ## Accessing Internal Components
 
@@ -426,7 +446,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-pgvis does not yet ship health or Prometheus metrics endpoints (they are designed but not implemented); the `/health` route above is your own.
+The router already mounts an unauthenticated `GET /healthz` liveness endpoint returning `{"status":"ok"}`; Prometheus metrics and deep readiness probes remain planned (`arch/11-metrics.md`). Pass a `tokio_util::sync::CancellationToken` to `Builder::with_shutdown(token)` and cancel it on shutdown so active pub/sub SSE and MCP HTTP streams drain cleanly.
 
 ### Graceful Shutdown
 
@@ -476,7 +496,7 @@ When the pool is exhausted, requests fail with `503` (`PGRST000`) rather than `5
 
 ## Data Cache
 
-Set `config.cache.enabled = true` to cache read responses in memory (primary-key lookups, plus list queries with `cache_lists = true`) for `ttl_seconds`, up to `max_entries`. REST and in-process mutations invalidate the affected table, volatile RPCs and schema reloads invalidate everything. MCP tool calls are not cached, but MCP writes also don't invalidate the REST data cache yet — keep TTLs short if agents write to tables that HTTP clients read through the cache.
+Set `config.cache.enabled = true` to cache read responses in memory (primary-key lookups, plus list queries with `cache_lists = true`) for `ttl_seconds`, bounded by `max_entries`, `max_entry_bytes` (default 256 KiB), and `max_total_bytes` (default 64 MiB). REST, in-process, and MCP mutations on the same instance invalidate the affected table, and volatile RPCs and schema reloads invalidate everything. Views and replica-routed reads are never cached.
 
 ## Error Handling
 

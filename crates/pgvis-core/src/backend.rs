@@ -154,6 +154,35 @@ pub struct ExecContext {
     /// A singular response was requested for a mutation: anything but
     /// exactly one affected row rolls the transaction back with `PGRST116`.
     pub single_row: bool,
+
+    /// Optional SQL transaction isolation level (hoisted from routine metadata).
+    pub isolation_level: Option<crate::cache::IsolationLevel>,
+
+    /// Explicit `search_path` schemas to apply via `SET LOCAL search_path` on
+    /// Postgres (always prefixed with `pg_catalog` to prevent `pg_temp` shadowing).
+    pub search_path: Vec<String>,
+
+    /// Optional validated IANA timezone from `Prefer: timezone=...`.
+    pub timezone: Option<String>,
+}
+
+/// Validate that a requested PostgreSQL role name is safe to pass to `SET LOCAL ROLE`
+/// / `set_config('role', ..., true)`.
+///
+/// Rejects empty/whitespace strings, NUL bytes, and PostgreSQL's case-insensitive
+/// `"none"` sentinel (which silently resets `current_user` to the privileged
+/// `session_user` instead of raising an error).
+pub fn validate_role_name(role: &str) -> Result<(), Error> {
+    if role.is_empty()
+        || role.chars().any(|c| c.is_control() || c.is_whitespace())
+        || role.eq_ignore_ascii_case("none")
+    {
+        return Err(Error::Auth {
+            message: "Invalid database role in authentication context".to_string(),
+            code: crate::error::ErrorCode::JwtInvalid,
+        });
+    }
+    Ok(())
 }
 
 impl ExecContext {

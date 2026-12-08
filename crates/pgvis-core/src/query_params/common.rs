@@ -25,6 +25,12 @@ use crate::select_ast::{JsonOperand, JsonOperation};
 /// which aborts the whole process rather than failing one request.
 pub const MAX_NESTING: usize = 32;
 
+/// Maximum number of JSON path hops (`->` / `->>`) in one column expression.
+pub const MAX_JSON_PATH_DEPTH: usize = 16;
+
+/// Maximum number of values allowed inside an `in.(...)` filter list.
+pub const MAX_IN_LIST_ITEMS: usize = 1_000;
+
 /// Reject input nested deeper than [`MAX_NESTING`], before any recursion.
 /// Counts every parenthesis (quoted ones included), which only errs towards
 /// rejecting absurd input.
@@ -108,9 +114,14 @@ pub fn dot(input: &mut &str) -> Result<()> {
 // JSON path
 // ---------------------------------------------------------------------------
 
-/// Zero or more JSON operations (`->key`, `->>key`, `->0`, `->>0`).
+/// Zero or more JSON operations (`->key`, `->>key`, `->0`, `->>0`), capped at
+/// [`MAX_JSON_PATH_DEPTH`] hops.
 pub fn json_path(input: &mut &str) -> Result<Vec<JsonOperation>> {
-    repeat(0.., json_operation).parse_next(input)
+    let ops: Vec<JsonOperation> = repeat(0.., json_operation).parse_next(input)?;
+    if ops.len() > MAX_JSON_PATH_DEPTH {
+        return Err(ContextError::new());
+    }
+    Ok(ops)
 }
 
 fn json_operation(input: &mut &str) -> Result<JsonOperation> {

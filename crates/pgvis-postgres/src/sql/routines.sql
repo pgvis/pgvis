@@ -103,6 +103,6 @@ LEFT JOIN LATERAL (
   FROM unnest(proconfig) setting
   WHERE setting ~ ANY($2)
 ) func_settings ON TRUE
-WHERE t.oid <> 'trigger'::regtype AND COALESCE(a.callable, true)
+WHERE t.oid NOT IN ('trigger'::regtype, 'event_trigger'::regtype, 'internal'::regtype) AND COALESCE(a.callable, true)
 AND prokind = 'f'
 AND p.pronamespace = ANY($1::regnamespace[])

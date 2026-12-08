@@ -52,8 +52,11 @@ impl PgvisServer {
         let port = free_port();
         let bind_addr = format!("127.0.0.1:{port}");
 
-        let router = pgvis_lib::Builder::new(dsn)
-            .config(config)
+        let mut builder = pgvis_lib::Builder::new(dsn).config(config.clone());
+        if config.jwt_secret.is_none() && config.anon_role.is_none() {
+            builder = builder.insecure_no_auth();
+        }
+        let router = builder
             .build()
             .await
             .expect("failed to build pgvis router");

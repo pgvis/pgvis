@@ -273,6 +273,7 @@ async fn table_routing_rejects_unsafe_and_nonpermanent_relations() {
             },
             ..Default::default()
         })
+        .insecure_no_auth()
         .build_components()
         .await
         .unwrap();

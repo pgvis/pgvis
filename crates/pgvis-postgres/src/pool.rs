@@ -29,12 +29,16 @@ struct Adaptive {
     config: AdaptivePoolConfig,
     limit: usize,
     last: Instant,
-    congestion: bool,
+    last_obs: Instant,
+    total_obs: u64,
+    slow_obs: u64,
+    hard_error: bool,
     demand: bool,
     success: bool,
 }
 
 impl Adaptive {
+    #[cfg(test)]
     fn observe(
         &mut self,
         now: Instant,
@@ -43,14 +47,45 @@ impl Adaptive {
         demand: bool,
         success: bool,
     ) -> Option<usize> {
-        self.congestion |= slow;
+        self.observe_weighted(now, hard_max, slow, false, demand, success)
+    }
+
+    fn observe_weighted(
+        &mut self,
+        now: Instant,
+        hard_max: usize,
+        slow: bool,
+        hard_error: bool,
+        demand: bool,
+        success: bool,
+    ) -> Option<usize> {
+        let interval = Duration::from_millis(self.config.adjustment_interval_ms);
+        // Discard stale counters from an earlier burst if no observations
+        // arrived for a full adjustment interval.
+        if now.duration_since(self.last_obs) >= interval {
+            self.total_obs = 0;
+            self.slow_obs = 0;
+            self.hard_error = false;
+            self.demand = false;
+            self.success = false;
+        }
+        self.last_obs = now;
+        self.total_obs = self.total_obs.saturating_add(1);
+        if slow {
+            self.slow_obs = self.slow_obs.saturating_add(1);
+        }
+        self.hard_error |= hard_error;
         self.demand |= demand;
         self.success |= success;
-        if now.duration_since(self.last) < Duration::from_millis(self.config.adjustment_interval_ms)
-        {
+        if now.duration_since(self.last) < interval {
             return None;
         }
-        let next = if self.congestion {
+        // Require either a backend/checkout error or sustained slowness (>=25%
+        // of observations in the window) so a single slow query cannot halve
+        // the pool for everyone else.
+        let congested =
+            self.hard_error || (self.slow_obs > 0 && self.slow_obs.saturating_mul(4) >= self.total_obs);
+        let next = if congested {
             (self.limit / 2).max(self.config.min_size)
         } else if self.demand && self.success {
             self.limit.saturating_add(1).min(hard_max)
@@ -58,7 +93,9 @@ impl Adaptive {
             self.limit
         };
         self.last = now;
-        self.congestion = false;
+        self.total_obs = 0;
+        self.slow_obs = 0;
+        self.hard_error = false;
         self.demand = false;
         self.success = false;
         let changed = next != self.limit;
@@ -111,11 +148,15 @@ impl ManagedPool {
         }
         let adaptive = config.adaptive.clone().map(|config| {
             raw.resize(config.min_size);
+            let now = Instant::now();
             Adaptive {
                 limit: config.min_size,
                 config,
-                last: Instant::now(),
-                congestion: false,
+                last: now,
+                last_obs: now,
+                total_obs: 0,
+                slow_obs: 0,
+                hard_error: false,
                 demand: false,
                 success: false,
             }
@@ -185,7 +226,7 @@ impl ManagedPool {
         if result.is_err() {
             counters.checkout_errors.fetch_add(1, Relaxed);
         }
-        self.feedback(result.is_err(), demand, false);
+        self.feedback(result.is_err(), result.is_err(), demand, false);
         result
     }
 
@@ -194,6 +235,7 @@ impl ManagedPool {
         cfg: &pgvis_core::backend::IntrospectConfig,
     ) -> Result<pgvis_core::SchemaCache, Error> {
         let checkout = self.checkout().await?;
+        let cancel = checkout.client().cancel_token();
         let query = checkout.introspect(cfg);
         if self.inner.config.query_timeout_ms == 0 {
             query.await
@@ -204,6 +246,7 @@ impl ManagedPool {
             )
             .await
             .unwrap_or_else(|_| {
+                spawn_cancel_query(cancel);
                 Err(Error::Introspection(
                     "schema introspection deadline exceeded".into(),
                 ))
@@ -236,6 +279,7 @@ impl ManagedPool {
             completed: false,
             success: false,
         };
+        let cancel = checkout.client().cancel_token();
         let query = checkout.execute(ctx, sql, params, mode);
         let deadline_ms = self.inner.config.query_timeout_ms;
         let result = if deadline_ms == 0 {
@@ -248,6 +292,7 @@ impl ManagedPool {
             tokio::time::timeout(Duration::from_millis(ms), query)
                 .await
                 .unwrap_or_else(|_| {
+                    spawn_cancel_query(cancel);
                     Err(Error::Execution {
                         message:
                             "database request deadline exceeded; execution outcome is uncertain"
@@ -265,26 +310,31 @@ impl ManagedPool {
         }
         if matches!(&result, Err(Error::Execution { db_code: Some(code), .. }) if code.starts_with("08") || code.starts_with("53") || code.starts_with("57"))
         {
-            self.feedback(true, false, false);
+            self.feedback(true, true, false, false);
         }
         // Never retry here: a lost COMMIT acknowledgement can hide a write.
         result
     }
 
-    fn feedback(&self, congested: bool, demand: bool, success: bool) {
+    fn feedback(&self, slow: bool, hard_error: bool, demand: bool, success: bool) {
         if self.inner.config.adaptive.is_none() {
             return;
         }
-        let mut adaptive = self.inner.adaptive.lock().expect("adaptive pool lock");
+        let mut adaptive = self
+            .inner
+            .adaptive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.inner.retired.is_cancelled() {
             return;
         }
         if let Some(state) = adaptive.as_mut() {
             let old = state.limit;
-            if let Some(next) = state.observe(
+            if let Some(next) = state.observe_weighted(
                 Instant::now(),
                 self.inner.config.size as usize,
-                congested,
+                slow,
+                hard_error,
                 demand,
                 success,
             ) {
@@ -300,7 +350,11 @@ impl ManagedPool {
 
     pub(crate) fn retire(&self) {
         // Serialize against AIMD resize so feedback cannot reopen admission.
-        let _adaptive = self.inner.adaptive.lock().expect("adaptive pool lock");
+        let _adaptive = self
+            .inner
+            .adaptive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.inner.retired.cancel();
         self.raw.close();
     }
@@ -366,11 +420,24 @@ impl Drop for Running<'_> {
             let slow = elapsed > Duration::from_millis(adaptive.target_query_time_ms);
             self.pool.feedback(
                 slow,
+                false,
                 self.pool.inner.waiting.load(Relaxed) > 0,
                 self.success,
             );
         }
     }
+}
+
+/// Best-effort asynchronous Postgres `CancelRequest` when a client-side deadline
+/// expires, so CPU/lock-heavy backend queries terminate instead of running on.
+fn spawn_cancel_query(cancel: tokio_postgres::CancelToken) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            cancel.cancel_query(crate::tls_connector()),
+        )
+        .await;
+    });
 }
 
 fn micros(elapsed: Duration) -> u64 {
@@ -431,7 +498,10 @@ mod tests {
             },
             limit: 1,
             last: now,
-            congestion: false,
+            last_obs: now,
+            total_obs: 0,
+            slow_obs: 0,
+            hard_error: false,
             demand: false,
             success: false,
         };

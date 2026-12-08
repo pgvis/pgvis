@@ -19,7 +19,11 @@ flowchart LR
     d["<b>Defaults</b>"] --> t["<b>TOML</b>"] --> e["<b>Env</b>"] --> c["<b>CLI</b>"]
 ```
 
-The config file is **strict**: a missing file, or any key pgvis does not recognise (a typo, or a PostgREST spelling such as `jwt-secret`), stops startup with an error that names the offending keys. Environment variables are not checked this way — an unrecognised `PGVIS_*` variable is silently ignored, so double-check the spelling (in particular the `__` for nested keys).
+Both the TOML config file **and** `PGVIS_*` environment variables are **strict**: a missing file, or any key pgvis does not recognise (such as a typo `PGVIS_JWT_SECRETT`, a PostgREST spelling `jwt-secret`, or a missing `__` like `PGVIS_PUBSUB_AUTHORIZE_FUNCTION`), stops startup with an error naming the offending keys.
+
+:::tip[Production deployment checklist]
+Before exposing pgvis to untrusted traffic or AI agents, read the [Production Security & Hardening guide](/guides/security).
+:::
 
 ## Environment Variables
 
@@ -34,6 +38,7 @@ These are read by the CLI itself (see [CLI Flags](#cli-flags)).
 | `PGVIS_SCHEMAS` | Schemas to expose (comma-separated; all commands) | `public` (SQLite tables live in `main`, so pass `main` there) |
 | `PGVIS_BIND` | `serve` bind address | `127.0.0.1:3000` |
 | `PGVIS_INSECURE_NO_AUTH` | `serve`: allow starting with neither `jwt_secret` nor `anon_role` (`true`) | `false` |
+| `PGVIS_MCP_HTTP` | `serve`: also serve MCP at `/mcp` via Streamable HTTP | `false` |
 | `PGVIS_REPLICA_DSNS` | `serve`: read replica DSNs (comma-separated) | none |
 | `PGVIS_CACHE_ENABLED` | `serve`: enable the in-memory read cache | `false` |
 | `PGVIS_CACHE_TTL` | `serve`: cache entry TTL in seconds | `60` |
@@ -46,7 +51,7 @@ These are read by the CLI itself (see [CLI Flags](#cli-flags)).
 
 ### Config-key variables
 
-Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PGVIS_<TABLE>__<KEY>` (keys inside a `[table]`). List-valued keys other than `schemas` (`extra_search_path`, `replica.replica_dsns`, `pubsub.allowed_channels`) are best set in the TOML file.
+Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PGVIS_<TABLE>__<KEY>` (keys inside a `[table]`). Comma-separated list env vars are supported for `PGVIS_SCHEMAS`, `PGVIS_EXTRA_SEARCH_PATH`, `PGVIS_ALLOWED_ROLES`, `PGVIS_CORS_ALLOWED_ORIGINS`, `PGVIS_MCP__ALLOWED_HOSTS`, and `PGVIS_MCP__ALLOWED_ORIGINS`; other lists (`replica.replica_dsns`, `pubsub.allowed_channels`, `replica.discovery.trusted_cidrs`) are best set in the TOML file.
 
 <Tabs>
 <TabItem label="Top-level">
@@ -56,15 +61,22 @@ Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PG
 | `PGVIS_JWT_SECRET` | `jwt_secret` | none |
 | `PGVIS_JWT_ALGO` | `jwt_algo` | `HS256` |
 | `PGVIS_JWT_AUD` | `jwt_aud` | none (`aud` not checked) |
+| `PGVIS_JWT_ISS` | `jwt_iss` | none (`iss` not checked) |
+| `PGVIS_JWT_REQUIRE_EXP` | `jwt_require_exp` | `true` |
 | `PGVIS_ANON_ROLE` | `anon_role` | none |
+| `PGVIS_ALLOWED_ROLES` | `allowed_roles` | `[]` (any valid role) |
 | `PGVIS_ROLE_CLAIM_KEY` | `role_claim_key` | `role` |
 | `PGVIS_AGGREGATES_ENABLED` | `aggregates_enabled` | `false` |
-| `PGVIS_PLAN_ENABLED` | `plan_enabled` | `false` |
+| `PGVIS_COUNT_EXACT_ENABLED` | `count_exact_enabled` | `true` |
+| `PGVIS_PLAN_ENABLED` | `plan_enabled` | `false` *(reserved)* |
 | `PGVIS_TX_ALLOW_OVERRIDE` | `tx_allow_override` | `false` |
 | `PGVIS_TX_ROLLBACK_ALL` | `tx_rollback_all` | `false` |
-| `PGVIS_MAX_ROWS` | `max_rows` | unlimited |
+| `PGVIS_MAX_ROWS` | `max_rows` | `1000` (`0` = unlimited) |
 | `PGVIS_STATEMENT_TIMEOUT_MS` | `statement_timeout_ms` | `30000` |
 | `PGVIS_READ_ONLY` | `read_only` | `false` |
+| `PGVIS_DIAGNOSTICS_ENABLED` | `diagnostics_enabled` | `false` |
+| `PGVIS_VERBOSE_ERRORS` | `verbose_errors` | `false` |
+| `PGVIS_CORS_ALLOWED_ORIGINS` | `cors_allowed_origins` | `[]` (CORS disabled) |
 | `PGVIS_PRE_REQUEST` | `pre_request` | none |
 | `PGVIS_OPENAPI_TITLE` | `openapi_title` | none |
 | `PGVIS_OPENAPI_SERVER_URL` | `openapi_server_url` | none |
@@ -76,13 +88,18 @@ Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PG
 | Variable | Config key | Default |
 |----------|-----------|---------|
 | `PGVIS_POOL__SIZE` | `pool.size` | `16` |
+| `PGVIS_POOL__MAX_WAITERS` | `pool.max_waiters` | `256` |
 | `PGVIS_POOL__TIMEOUT_MS` | `pool.timeout_ms` | `5000` |
+| `PGVIS_POOL__QUERY_TIMEOUT_MS` | `pool.query_timeout_ms` | `35000` |
 | `PGVIS_POOL__CREATE_TIMEOUT_MS` | `pool.create_timeout_ms` | `5000` |
 | `PGVIS_POOL__RECYCLE_TIMEOUT_MS` | `pool.recycle_timeout_ms` | `5000` |
 | `PGVIS_POOL__KEEPALIVES` | `pool.keepalives` | `true` |
 | `PGVIS_POOL__KEEPALIVES_IDLE_SECS` | `pool.keepalives_idle_secs` | `60` |
 | `PGVIS_POOL__CONNECT_TIMEOUT_SECS` | `pool.connect_timeout_secs` | `10` |
 | `PGVIS_POOL__RECYCLING_METHOD` | `pool.recycling_method` | `Fast` |
+| `PGVIS_POOL__ADAPTIVE__MIN_SIZE` | `pool.adaptive.min_size` | `2` (when `[pool.adaptive]` enabled) |
+| `PGVIS_POOL__ADAPTIVE__TARGET_QUERY_TIME_MS` | `pool.adaptive.target_query_time_ms` | `250` |
+| `PGVIS_POOL__ADAPTIVE__ADJUSTMENT_INTERVAL_MS` | `pool.adaptive.adjustment_interval_ms` | `1000` |
 
 </TabItem>
 <TabItem label="routing">
@@ -92,7 +109,7 @@ Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PG
 | `PGVIS_ROUTING__PREFIX` | `routing.prefix` | `api` |
 | `PGVIS_ROUTING__SCHEMA_IN_PATH` | `routing.schema_in_path` | `true` |
 | `PGVIS_ROUTING__DEFAULT_SCHEMA` | `routing.default_schema` | `public` |
-| `PGVIS_ROUTING__MCP_SEPARATOR` | `routing.mcp_separator` | `/` |
+| `PGVIS_ROUTING__MCP_SEPARATOR` | `routing.mcp_separator` | `/` (rendered as `-` in MCP tool names) |
 
 </TabItem>
 <TabItem label="replica">
@@ -102,6 +119,11 @@ Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PG
 | `PGVIS_REPLICA__MAX_REPLICATION_LAG_BYTES` | `replica.max_replication_lag_bytes` | `10485760` (10 MB) |
 | `PGVIS_REPLICA__HEALTH_CHECK_INTERVAL_MS` | `replica.health_check_interval_ms` | `5000` |
 | `PGVIS_REPLICA__PRIMARY_READS` | `replica.primary_reads` | `true` |
+| `PGVIS_REPLICA__DISCOVERY__PORT` | `replica.discovery.port` | primary port / `5432` |
+| `PGVIS_REPLICA__DISCOVERY__MAX_NODES` | `replica.discovery.max_nodes` | `8` |
+| `PGVIS_REPLICA__DISCOVERY__REFRESH_INTERVAL_MS` | `replica.discovery.refresh_interval_ms` | `5000` |
+| `PGVIS_REPLICA__DISCOVERY__STALE_AFTER_MS` | `replica.discovery.stale_after_ms` | `30000` |
+| `PGVIS_REPLICA__DISCOVERY__ALLOW_INSECURE` | `replica.discovery.allow_insecure` | `false` |
 
 </TabItem>
 <TabItem label="cache">
@@ -111,6 +133,8 @@ Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PG
 | `PGVIS_CACHE__ENABLED` | `cache.enabled` | `false` |
 | `PGVIS_CACHE__TTL_SECONDS` | `cache.ttl_seconds` | `60` |
 | `PGVIS_CACHE__MAX_ENTRIES` | `cache.max_entries` | `10000` |
+| `PGVIS_CACHE__MAX_ENTRY_BYTES` | `cache.max_entry_bytes` | `262144` (256 KiB) |
+| `PGVIS_CACHE__MAX_TOTAL_BYTES` | `cache.max_total_bytes` | `67108864` (64 MiB) |
 | `PGVIS_CACHE__CACHE_LISTS` | `cache.cache_lists` | `false` |
 
 </TabItem>
@@ -128,6 +152,17 @@ Every scalar config key can also be set as `PGVIS_<KEY>` (top-level keys) or `PG
 | `PGVIS_PUBSUB__RECONNECT_BASE_MS` | `pubsub.reconnect_base_ms` | `500` |
 | `PGVIS_PUBSUB__RECONNECT_MAX_MS` | `pubsub.reconnect_max_ms` | `30000` |
 | `PGVIS_PUBSUB__KEEPALIVE_INTERVAL_SECS` | `pubsub.keepalive_interval_secs` | `15` |
+| `PGVIS_PUBSUB__MAX_SSE_DURATION_SECS` | `pubsub.max_sse_duration_secs` | `3600` (1 hour) |
+
+</TabItem>
+<TabItem label="mcp">
+
+| Variable | Config key | Default |
+|----------|-----------|---------|
+| `PGVIS_MCP__ALLOWED_HOSTS` | `mcp.allowed_hosts` | loopback (`localhost`, `127.0.0.1`, `::1`) |
+| `PGVIS_MCP__ALLOWED_ORIGINS` | `mcp.allowed_origins` | `[]` (rejects cross-origin `Origin` headers) |
+| `PGVIS_MCP__MAX_SESSIONS` | `mcp.max_sessions` | `256` |
+| `PGVIS_MCP__SESSION_IDLE_TIMEOUT_SECS` | `mcp.session_idle_timeout_secs` | `120` |
 
 </TabItem>
 </Tabs>
@@ -145,19 +180,24 @@ Create a `pgvis.toml` file and reference it with `--config pgvis.toml` or `PGVIS
 schemas = ["public", "api"]
 extra_search_path = ["extensions"]
 
-# Authentication
-jwt_secret = "your-secret-key-here"
+# Authentication (prefer passing PGVIS_JWT_SECRET via env/secret file)
 jwt_algo = "HS256"
 jwt_aud = "my-api"          # optional: require this `aud` claim
+jwt_iss = "https://auth.example.com"  # optional: require this `iss` claim
+jwt_require_exp = true      # reject tokens without `exp`
+allowed_roles = ["authenticated", "web_anon"]
 anon_role = "web_anon"
 role_claim_key = "role"
 
-# Feature gates
-aggregates_enabled = true
-plan_enabled = false
-tx_allow_override = true
+# Feature gates & security
+aggregates_enabled = false
+count_exact_enabled = true
+tx_allow_override = false
 tx_rollback_all = false
 read_only = false
+diagnostics_enabled = false
+verbose_errors = false
+cors_allowed_origins = []   # e.g. ["https://app.example.com"]
 
 # Query limits
 max_rows = 1000
@@ -222,10 +262,13 @@ cache_lists = false
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `jwt_secret` | `string?` | unset | Key used to verify tokens. For `HS256`/`HS384`/`HS512` it is the shared secret (used as raw bytes). For `RS256`/`EdDSA` it is the **PEM-encoded public key itself** (the key text, not a file path); a key that fails to parse makes every authenticated request fail with a 500 rather than falling back to HMAC. If unset, JWT verification is disabled and every request runs as `anon_role`. |
+| `jwt_secret` | `string?` | unset | Key used to verify tokens. For `HS256`/`HS384`/`HS512` it is the shared secret (**minimum 32 bytes**; shorter HMAC secrets are rejected with 500). For `RS256`/`EdDSA` it is the **PEM-encoded public key itself** (the key text, not a file path); an invalid PEM fails with 500 rather than falling back to HMAC. Redacted from `Debug` and serialization. |
 | `jwt_algo` | `enum` | `HS256` | JWT signing algorithm. One of: `HS256`, `HS384`, `HS512`, `RS256`, `EdDSA`. |
-| `jwt_aud` | `string?` | unset | Required audience. When set, a token whose `aud` does not include this value is rejected (401). When unset, `aud` is not checked. Set it whenever the signing key is shared with other applications. |
-| `anon_role` | `string?` | unset | The database role used for unauthenticated requests, and for tokens without a role claim. On Postgres, this role's permissions define anonymous access. On SQLite it is informational only. |
+| `jwt_aud` | `string?` | unset | Required audience. When set, tokens must carry an `aud` claim matching this value (401 otherwise). Set it whenever the signing key is shared across apps. |
+| `jwt_iss` | `string?` | unset | Required issuer. When set, tokens must carry an `iss` claim matching this value (401 otherwise). |
+| `jwt_require_exp` | `bool` | `true` | Require every JWT to include a numeric `exp` claim. Disable only if legacy tokens without `exp` must be accepted. |
+| `anon_role` | `string?` | unset | Database role used for unauthenticated requests (when no `Authorization` header is sent) and for tokens without a role claim. Malformed `Authorization` headers always return 401 rather than falling back to `anon_role`. |
+| `allowed_roles` | `string[]` | `[]` | Optional allowlist of database roles that JWTs (and `anon_role`) may assume. Non-listed roles are rejected with `403 PGRST303`. The PostgreSQL sentinel role `"none"` (case-insensitive) and whitespace/control characters are always rejected. |
 | `role_claim_key` | `string` | `"role"` | The (top-level) JWT claim that names the database role. Its value becomes the transaction's role. |
 
 #### How JWT auth works
@@ -261,18 +304,22 @@ When `jwt_secret` is unset, tokens are not verified and every request runs as `a
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `aggregates_enabled` | `bool` | `false` | Whether aggregate functions (`sum`, `avg`, `count`, `min`, `max`) are allowed in `select`. Disabled by default because aggregates can be expensive without proper indexes. |
-| `plan_enabled` | `bool` | `false` | Whether clients can request `Accept: application/vnd.pgrst.plan+json` to get the query execution plan. |
-| `tx_allow_override` | `bool` | `false` | Whether `Prefer: tx=rollback` is honoured. When false, the preference is silently ignored. |
-| `tx_rollback_all` | `bool` | `false` | Force rollback of ALL transactions regardless of client preference. Useful for testing/staging environments. |
-| `read_only` | `bool` | `false` | MCP read-only mode (also set by `pgvis mcp --read-only`). The MCP tool catalogue omits create/update/delete tools and all RPC tools, such calls are rejected if attempted anyway, and the `pubsub_publish` tool is refused. It does **not** restrict the REST API — use database privileges for that. |
+| `aggregates_enabled` | `bool` | `false` | Whether aggregate functions (`sum`, `avg`, `count`, `min`, `max`) are allowed in `select` (tables, mutations, and RPCs). Disabled by default because aggregates can be expensive without proper indexes. |
+| `count_exact_enabled` | `bool` | `true` | Whether `Prefer: count=exact` is honoured. Set `false` on public APIs with large tables to prevent full-table count scans. |
+| `plan_enabled` | `bool` | `false` | Reserved for PostgREST's `Accept: application/vnd.pgrst.plan+json` (not yet implemented). |
+| `tx_allow_override` | `bool` | `false` | Whether `Prefer: tx=rollback` / `tx=commit` is honoured. When false, the preference is silently ignored. |
+| `tx_rollback_all` | `bool` | `false` | Force rollback of ALL transactions across REST, MCP, and in-process RPC (unless `tx_allow_override = true` and the client sends `Prefer: tx=commit`). Useful for staging/dry-run environments. |
+| `read_only` | `bool` | `false` | Reject all writes across every surface: REST table mutations and volatile RPCs (`403 PGRST303`), MCP create/update/delete/call tools, and Pub/Sub publish (`403`). Pair with a read-only DB role in production. |
+| `diagnostics_enabled` | `bool` | `false` | Mount `GET /pgvis/cache` (and allow `GET /pubsub` / MCP `pubsub_channels` even when `pubsub.authorize_function` is set). Off by default so internal pool/cache/channel metrics aren't exposed. |
+| `verbose_errors` | `bool` | `false` | Include raw internal 5xx error messages, JWT decode error details, and Postgres `Key (...)` constraint details in HTTP/MCP responses. Keep `false` in production (full details are always logged server-side). |
+| `cors_allowed_origins` | `string[]` | `[]` | Explicit CORS `Access-Control-Allow-Origin` allowlist. Empty disables CORS headers. |
 
 ### Query Limits
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_rows` | `u64?` | unset (unlimited) | Maximum number of rows a read returns. Acts as a server-side cap on `limit`: when a client requests more rows than this (or no limit), the response is capped. It never limits which rows a `PATCH`/`DELETE` changes. |
-| `statement_timeout_ms` | `u64?` | `30000` (30s) | SQL statement timeout in milliseconds, set per transaction (`statement_timeout`). Prevents runaway queries. Set to `0` to disable. |
+| `max_rows` | `u64?` | `1000` | Maximum number of rows returned per read and per embedded relation. Set to `0` (or `None` in Rust) for unlimited. Never limits which rows a `PATCH`/`DELETE` changes. |
+| `statement_timeout_ms` | `u64?` | `30000` (30s) | SQL statement timeout in milliseconds, enforced per transaction on both Postgres (`SET LOCAL statement_timeout`) and SQLite (progress handler). Set to `0` to disable. |
 
 ### Connection Pool
 
@@ -283,8 +330,11 @@ Each request takes one pooled connection for two round trips, however many claim
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `pool.size` | `u32` | `16` | Maximum number of database connections in the pool. Each concurrent request holds one connection for its transaction duration. For replicas, each replica pool gets this many connections independently. |
-| `pool.timeout_ms` | `u64` | `5000` (5s) | Pool checkout timeout. If all connections are busy, new requests wait up to this duration before returning 503 Service Unavailable. Set to `0` for no timeout (not recommended). |
+| `pool.size` | `u32` | `16` | Maximum number of database connections in the pool (hard ceiling when `[pool.adaptive]` is enabled). |
+| `pool.max_waiters` | `usize` | `256` | Maximum requests allowed to queue for a connection before fast-failing with `503 PGRST000`. |
+| `pool.timeout_ms` | `u64` | `5000` (5s) | Pool checkout timeout before returning `503 Service Unavailable`. Set to `0` for no timeout (not recommended). |
+| `pool.query_timeout_ms` | `u64` | `35000` (35s) | Network/execution deadline per query checkout. On timeout, pgvis sends a Postgres query-cancellation request and discards the connection. |
+| `pool.adaptive` | `table?` | unset | Opt-in AIMD adaptive pool sizing (`min_size`, `target_query_time_ms`, `adjustment_interval_ms`) that scales active concurrency between `min_size` and `pool.size`. |
 | `pool.create_timeout_ms` | `u64` | `5000` (5s) | Timeout for creating a new connection. Bounds how long establishing a new TCP connection + TLS handshake + Postgres auth can take. Set to `0` for no timeout. |
 | `pool.recycle_timeout_ms` | `u64` | `5000` (5s) | Timeout for recycling/validating an existing connection. When a pooled connection is checked out, the recycling query must complete within this time or the connection is discarded. Set to `0` for no timeout. |
 | `pool.keepalives` | `bool` | `true` | Whether TCP keepalive is enabled on connections. Critical for connections through NATs, firewalls, or load balancers that silently drop idle TCP connections. |
@@ -406,15 +456,17 @@ An optional in-memory cache for read responses. Off by default — when disabled
 | `cache.enabled` | `bool` | `false` | Master switch. When `true`, an in-memory response cache is created at startup. |
 | `cache.ttl_seconds` | `u64` | `60` | How long a cached entry lives before it expires and the next read re-queries the database. Lower = fresher data; higher = less DB load. |
 | `cache.max_entries` | `u64` | `10000` | Maximum entries held. When full, entries are evicted (SIEVE policy, which removes stale-generation entries before live ones). |
+| `cache.max_entry_bytes` | `usize` | `262144` (256 KiB) | Maximum serialized body size of a single cached response; larger responses are served live without caching. |
+| `cache.max_total_bytes` | `usize` | `67108864` (64 MiB) | Cumulative resident byte budget across all cached response bodies. |
 | `cache.cache_lists` | `bool` | `false` | Whether to cache list/collection queries in addition to primary-key lookups. See the caveats below before enabling. |
 
 #### What gets cached
 
-- **PK lookups** (every primary-key column filtered with `eq`) are cached whenever the cache is enabled.
+- **PK lookups** (every primary-key column filtered with `eq`, empty JSON path) are cached whenever the cache is enabled.
 - **List queries** are cached only when `cache_lists = true`.
-- **Queries with embeds** are never cached.
+- **Queries with embeds**, **views**, **reads routed to read replicas**, reads with a `pre_request` hook, and reads returning database-supplied `response.status`/`response.headers` GUCs are never cached.
 
-The cache key hashes the request's **JWT claims** together with the **rendered SQL and parameters** (a keyed hash with a random per-process key), prefixed by the database role and the table's current **generation**. This means each entry is unique per `(role, identity, query shape, table generation)`:
+The cache key computes a **256-bit keyed HMAC-SHA256** (random per-process key) over the database role (distinguishing `None` / `"default"` from `Some("anon")` / `"r:anon"`), canonicalized **JWT claims**, and the **rendered SQL and parameters**, combined with the table's current **generation**. This means each entry is unique per `(role, identity, query shape, table generation)`:
 
 - Two users who share a role but differ in identity (e.g. different `sub`) get separate entries — one user's row-level-security-filtered rows are never served to another.
 - The same primary key requested with a different `select`, an extra filter, a different order, or different pagination gets a separate entry — the cache never returns a response of the wrong shape.
@@ -435,19 +487,20 @@ Only the directly-written table is invalidated by a mutation: a write that casca
 - **List cardinality.** High-variety list traffic produces many distinct keys, yielding low hit rates and high memory churn. This is why `cache_lists` is off by default.
 - **Write-heavy workloads.** Frequent writes to a table keep invalidating its entries before they pay off, and cascading writes (FKs, triggers) can leave other tables' entries stale for up to `ttl_seconds`. The cache targets read-heavy workloads.
 
-#### Monitoring
+#### Monitoring & Health
 
-`GET /pgvis/cache` (a fixed path, not under your configured prefix) returns the current settings, hit/miss/invalidation counters and the hit rate, plus connection-pool occupancy:
+- `GET /healthz` is always mounted unauthenticated and returns `200 OK` with `{"status":"ok"}` for load-balancer liveness checks.
+- `GET /pgvis/cache` (fixed path) is **disabled (`404`) by default**. Set `diagnostics_enabled = true` to enable it; it still requires normal API authentication and returns cache settings/stats, primary pool metrics, reader pool statuses (with discovered IPs/ports redacted unless `verbose_errors = true`), and replica discovery status:
 
 ```json
 {
-  "settings": { "enabled": true, "ttl_seconds": 60, "max_entries": 10000, "cache_lists": false },
+  "settings": { "enabled": true, "ttl_seconds": 60, "max_entries": 10000, "max_entry_bytes": 262144, "max_total_bytes": 67108864, "cache_lists": false },
   "stats":    { "hits": 1280, "misses": 240, "invalidations": 12, "entries": 305, "hit_rate": 84.21 },
-  "pool":     { "max_size": 16, "size": 4, "available": 3, "waiting": 0 }
+  "pool":     { "max_size": 16, "hard_max_size": 16, "size": 4, "available": 3, "waiting": 0, "metrics": { ... } },
+  "readers":  [],
+  "replica_discovery": null
 }
 ```
-
-The endpoint is always available; `stats` is `null` when caching is disabled, and `pool` is `null` on SQLite. It authenticates like the data API (a 401 without a token when `jwt_secret` is set and there is no `anon_role`).
 
 ### Hooks
 
@@ -461,16 +514,25 @@ The endpoint is always available; `stats` is `null` when caching is disabled, an
 |-------|------|---------|-------------|
 | `openapi_title` | `string?` | unset | Title in the OpenAPI document's `info` section. |
 | `openapi_server_url` | `string?` | unset | Server URL override for the OpenAPI spec (for proxied deployments). |
-| `openapi_mode` | `enum` | `IgnorePrivileges` | Controls spec generation. `IgnorePrivileges`: show everything. `FollowPrivileges`: filter based on role. `Disabled`: disable the endpoint entirely. |
+| `openapi_mode` | `enum` | `IgnorePrivileges` | Controls root/OpenAPI behavior. `IgnorePrivileges`: show all exposed tables/functions. `Disabled`: return `404` on the root endpoint regardless of `Accept`. `FollowPrivileges`: returns `501 PGV001` (per-role filtering is not yet implemented, so it fails closed rather than over-exposing). |
 
 ### Routing
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `routing.prefix` | `string` | `"api"` | URL prefix for all API routes. Leading/trailing slashes stripped. Set to `""` for PostgREST-compatible flat routes. |
-| `routing.schema_in_path` | `bool` | `true` | Whether the schema name appears in the URL path. When `true`: `/{prefix}/{schema}/{table}`. When `false`: `/{prefix}/{table}` with schema from header. |
+| `routing.schema_in_path` | `bool` | `true` | Whether the schema name appears in the URL path. When `true`: `/{prefix}/{schema}/{table}`. When `false`: `/{prefix}/{table}` with schema from header (`Accept-Profile` on reads, `Content-Profile` on writes). |
 | `routing.default_schema` | `string` | `"public"` | The default schema when `schema_in_path = false` and no profile header is sent. Must be one of the schemas listed in `schemas`. |
-| `routing.mcp_separator` | `char` | `'/'` | Separator in MCP tool names. `/` maps to hierarchical discovery. `.` is an alternative for flat tool lists. |
+| `routing.mcp_separator` | `char` | `'/'` | Separator configured for MCP tool names. Only MCP-safe characters (`[a-zA-Z0-9_-]`) are emitted verbatim; non-safe characters including the default `'/'` are rendered as `'-'` (e.g., `public-list_users`). |
+
+### MCP Streamable HTTP (`[mcp]`)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `mcp.allowed_hosts` | `string[]` | `["localhost", "127.0.0.1", "::1"]` | Allowed `Host` header values on `/mcp` (DNS-rebinding protection). Set to your public hostnames when deploying behind a proxy. |
+| `mcp.allowed_origins` | `string[]` | `[]` | Allowed browser `Origin` headers on `/mcp`. Strict Origin validation is always enabled: requests carrying an unlisted `Origin` are rejected with `403`, while non-browser clients without `Origin` are allowed. |
+| `mcp.max_sessions` | `usize` | `256` | Maximum concurrent active Streamable HTTP MCP sessions (`0` = unlimited). |
+| `mcp.session_idle_timeout_secs` | `u64` | `120` | Idle duration before abandoned MCP sessions are automatically closed and evicted. |
 
 ### Database Connection and TLS (Postgres)
 
@@ -485,11 +547,12 @@ There are no TLS config keys: TLS follows the DSN's `sslmode` parameter, for the
 Server certificates are always verified against the platform trust store; set `SSL_CERT_FILE` to point at a CA bundle (for example your provider's root CA) when the server's CA is not in it. libpq-only parameters such as `sslrootcert`, `sslcert`, and the `verify-ca`/`verify-full` modes are not supported.
 
 ```bash
-pgvis --dsn "postgres://app:secret@db.example.com:5432/app?sslmode=require" serve
-SSL_CERT_FILE=/etc/ssl/certs/my-db-ca.pem pgvis --dsn "postgres://…?sslmode=require" serve
+export PGVIS_DSN="postgres://app:secret@db.example.com:5432/app?sslmode=require"
+pgvis serve
+SSL_CERT_FILE=/etc/ssl/certs/my-db-ca.pem pgvis serve
 ```
 
-The DSN's password is redacted (`***`) in pgvis's startup logs. PostgreSQL 17 or newer is required (17 and 18 are tested); older servers are rejected at startup.
+In startup logs, URL userinfo and query parameters are stripped (e.g. `postgres://db.example.com:5432/app`), SQLite query strings are stripped, and libpq keyword DSNs are fully replaced with `<PostgreSQL connection details redacted>`. Pass credentials via `PGVIS_DSN` rather than `--dsn` CLI arguments (which are visible in process listings). PostgreSQL 17 or newer is required (17 and 18 are tested); older servers are rejected at startup.
 
 ### Schema Cache Reload
 
@@ -569,9 +632,9 @@ CLI flags override config file and environment variable values.
 | `--cache-lists` | `PGVIS_CACHE_LISTS` | Also cache list queries (not just PK lookups) |
 | `--pubsub-enabled` | `PGVIS_PUBSUB_ENABLED` | Enable pub/sub (SSE at `/pubsub/{channel}` and MCP tools) |
 | `--pubsub-channel-prefix <PREFIX>` | `PGVIS_PUBSUB_CHANNEL_PREFIX` | Pub/sub channel prefix (`pubsub.channel_prefix`) |
-| `--mcp-http` | — | Also serve MCP at `/mcp` via Streamable HTTP |
+| `--mcp-http` | `PGVIS_MCP_HTTP` | Also serve MCP at `/mcp` via Streamable HTTP |
 
-`serve` is the default command, but when the subcommand is omitted its flags take their built-in defaults and the `serve`-only variables above (`PGVIS_BIND`, `PGVIS_INSECURE_NO_AUTH`, `PGVIS_CACHE_*`, …) are **not** read. Name `serve` explicitly.
+`serve` is the default subcommand when omitted (e.g. `pgvis --dsn ...`), and honours the same `PGVIS_*` environment variables. Naming `serve` explicitly is still recommended for clarity.
 
 ### `pgvis mcp`
 
@@ -631,7 +694,8 @@ PGVIS_MAX_ROWS=500 pgvis --config pgvis.toml serve
 | `pubsub.authorize_function` | string | unset | SQL function called as `fn(channel text, op text)` (`op` is `'subscribe'` or `'publish'`) in a transaction running as the caller's role with their JWT claims set. Anything but `true` (false, NULL, or an error) is a 403. Unset = any caller that passes JWT verification may use every channel in `allowed_channels` |
 | `pubsub.reconnect_base_ms` | integer | `500` | Listener reconnect backoff base (`base * 2^attempt`) |
 | `pubsub.reconnect_max_ms` | integer | `30000` | Listener reconnect backoff cap |
-| `pubsub.keepalive_interval_secs` | integer | `15` | Interval of the SSE `: keepalive` comment that keeps idle connections open through proxies |
+| `pubsub.keepalive_interval_secs` | integer | `15` | Interval of the SSE `: keepalive` comment (clamped to `>= 1`s) that keeps idle connections open through proxies |
+| `pubsub.max_sse_duration_secs` | integer | `3600` | Maximum lifetime in seconds for an SSE stream (`0` = unlimited). Streams also close automatically when the caller's JWT `exp` elapses |
 
 TOML example:
 

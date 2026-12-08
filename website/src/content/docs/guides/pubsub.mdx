@@ -67,7 +67,7 @@ event: message
 data: {"channel":"chat","payload":"{\"user\":\"alice\",\"text\":\"hi\"}","timestamp":"2026-06-01T10:00:01.123Z"}
 ```
 
-The connection stays open until the client disconnects. A keepalive comment (`: keepalive`) is sent every `keepalive_interval_secs` (default 15 seconds) to prevent proxy timeouts. A subscriber that falls more than `channel_buffer_size` messages behind receives a `: lagged N messages` comment in place of the messages it missed.
+The connection stays open until the client disconnects, the caller's JWT `exp` passes, `max_sse_duration_secs` (default 1 hour) elapses, or the server shuts down gracefully. A keepalive comment (`: keepalive`) is sent every `keepalive_interval_secs` (default 15 seconds, minimum 1s) to prevent proxy timeouts. A subscriber that falls more than `channel_buffer_size` messages behind receives a `: lagged N messages` comment in place of the messages it missed.
 
 Before the stream opens, pgvis validates the channel name, runs `authorize_function` with `op = 'subscribe'` (if configured) and reserves a subscriber slot; any failure is returned as an [error response](#errors) instead of a stream.
 
@@ -117,7 +117,9 @@ Returns the channels with subscribers on this instance and their counts:
 }
 ```
 
-The status endpoint requires the same authentication as subscribe/publish (it reveals channel names); `authorize_function` is not consulted for it.
+The status endpoint requires the same authentication as subscribe/publish (it reveals channel names). When `authorize_function` is configured for per-tenant channel ACLs, `GET /pubsub` returns `403 Forbidden` unless `diagnostics_enabled = true`, preventing tenants from enumerating other tenants' active channel names.
+
+Publishing via `POST /pubsub/{channel}` is also rejected with `403` when `read_only = true`.
 
 ### Errors
 
@@ -142,7 +144,7 @@ Authentication failures (`401`) use the data API's `PGRST3xx` error format.
 
 When pub/sub is enabled, two additional MCP tools become available on the Streamable HTTP MCP endpoint (`serve --mcp-http`). The stdio server (`pgvis mcp`) does not offer them.
 
-MCP calls carry no JWT, so these tools run as the `anon_role` with no claims, and are refused when `jwt_secret` is set without an `anon_role` — the same rule as every other [MCP tool](/guides/mcp#authentication).
+Over Streamable HTTP (`/mcp`), these tools run under the caller's verified JWT role and claims (or `anon_role` when anonymous access is enabled), and unauthenticated requests are rejected with `401` when `jwt_secret` is set without `anon_role`. `pubsub_channels` is disabled when `authorize_function` is configured (unless `diagnostics_enabled = true`).
 
 ### `pubsub_publish`
 
@@ -255,8 +257,8 @@ async fn main() -> anyhow::Result<()> {
         println!("Active channels: {}", status.channels.len());
     }
 
-    // Serve the router (includes /pubsub endpoints)
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+    // Serve the router on loopback behind a TLS reverse proxy (includes /pubsub endpoints)
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     axum::serve(listener, components.router).await?;
     Ok(())
 }
@@ -343,7 +345,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = components.router.merge(custom_routes);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -361,7 +363,8 @@ async fn main() -> anyhow::Result<()> {
 | `authorize_function` | string | none | SQL function `fn(channel text, op text) returns boolean` that authorizes each subscribe/publish as the caller's role |
 | `max_subscribers` | usize | `1000` | Maximum concurrent SSE subscribers on this instance |
 | `max_subscribers_per_identity` | usize | `100` | Maximum concurrent SSE subscribers per JWT role + `sub` (`0` = no limit); callers without `sub` are bounded by `max_subscribers` only |
-| `keepalive_interval_secs` | u64 | `15` | Interval between SSE `: keepalive` comments |
+| `keepalive_interval_secs` | u64 | `15` | Interval between SSE `: keepalive` comments (clamped to `>= 1`s) |
+| `max_sse_duration_secs` | u64 | `3600` | Maximum SSE connection duration in seconds (`0` = unlimited); streams also terminate at JWT `exp` |
 | `reconnect_base_ms` | u64 | `500` | Listener reconnect backoff base |
 | `reconnect_max_ms` | u64 | `30000` | Listener reconnect backoff cap |
 

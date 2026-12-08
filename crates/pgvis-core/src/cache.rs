@@ -31,6 +31,37 @@ fn default_true() -> bool {
     true
 }
 
+fn serialize_qi_map<V, S>(
+    map: &IndexMap<QualifiedIdentifier, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    V: Serialize,
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut s = serializer.serialize_map(Some(map.len()))?;
+    for (k, v) in map {
+        s.serialize_entry(&k.to_string(), v)?;
+    }
+    s.end()
+}
+
+fn serialize_media_handlers<S>(
+    map: &HashMap<(String, String), MediaHandler>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut s = serializer.serialize_map(Some(map.len()))?;
+    for ((schema, media_type), v) in map {
+        s.serialize_entry(&format!("{schema}:{media_type}"), v)?;
+    }
+    s.end()
+}
+
 // ---------------------------------------------------------------------------
 // Identifiers
 // ---------------------------------------------------------------------------
@@ -103,6 +134,7 @@ pub struct SchemaCache {
     /// Includes both base tables and views. The [`Table::is_view`] flag
     /// distinguishes them. Views may have [`Table::insertable`] = true
     /// if they have INSTEAD OF triggers or are simple enough for auto-update.
+    #[serde(serialize_with = "serialize_qi_map")]
     pub tables: IndexMap<QualifiedIdentifier, Table>,
 
     /// Foreign-key relationships between tables (M2O, O2M, O2O, M2M).
@@ -130,6 +162,7 @@ pub struct SchemaCache {
     /// The plan layer uses argument matching to select the correct overload.
     ///
     /// On SQLite: this map is empty (`dialect.has_routines = false`).
+    #[serde(serialize_with = "serialize_qi_map")]
     pub routines: IndexMap<QualifiedIdentifier, Vec<Routine>>,
 
     /// Data representation transforms (domain type ↔ JSON/text conversions).
@@ -153,6 +186,7 @@ pub struct SchemaCache {
     ///
     /// `MediaHandlerMap` populated by `mediaHandlers` SQL query.
     /// Postgres only — SQLite has no aggregate function discovery.
+    #[serde(serialize_with = "serialize_media_handlers")]
     pub media_handlers: HashMap<(String, String), MediaHandler>,
 
     /// Pre-built index mapping each table to the indices of its relationships.

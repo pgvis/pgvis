@@ -32,7 +32,7 @@ Point pgvis at a database. It introspects the schema at startup, reloads it when
 - **Mutation guards** — `limit`/`order` on PATCH/DELETE bound the rows changed; `Prefer: max-affected=N` (with `handling=strict`) and singular-object requests roll the transaction back when violated
 - **RPC** — call database functions with typed arguments; overloads resolved by argument names; volatile functions are refused on GET (405) and always run on the primary
 - **Database-raised errors** — `RAISE EXCEPTION` maps to 400, and `PTxyz` SQLSTATEs map to HTTP status `xyz`
-- **JWT authentication** — HS256/HS384/HS512/RS256/EdDSA with `exp`/`nbf` checks, optional audience (`jwt_aud`), role switching, and Row-Level Security
+- **JWT authentication** — HS256/HS384/HS512 (32+ byte secrets) and RS256/EdDSA with required `exp` by default, `nbf`, optional `jwt_aud`/`jwt_iss`/`allowed_roles`, role switching, and Row-Level Security across REST, Pub/Sub, and Streamable HTTP `/mcp`
 - **Live schema reload** — `NOTIFY pgrst, 'reload schema'`, `SIGUSR1`, or a programmatic reload refreshes REST, OpenAPI, and MCP without a restart
 - **Pub/sub** — opt-in Postgres `LISTEN`/`NOTIFY` channels: subscribe over SSE, publish over REST or MCP, with optional per-caller authorization by a SQL function
 - **Data cache** — optional in-memory response cache for primary-key lookups (and, if enabled, list queries), invalidated on schema reload
@@ -49,7 +49,7 @@ Point pgvis at a database. It introspects the schema at startup, reloads it when
 | **Backend-agnostic** | An I/O-free core works with any database implementing the `Backend` trait. A `Dialect` capability system gates features per backend |
 | **PostgREST-compatible** | Same query DSL, same `Prefer` header semantics, same `PGRST*` error codes — drop-in replacement |
 | **Safe by construction** | Parameterized SQL (never string interpolation), JWT auth, role switching, RLS, statement timeouts. MCP update/delete tools refuse calls without a valid filter |
-| **Secure defaults** | `pgvis serve` binds `127.0.0.1` and refuses to start without `jwt_secret` or `anon_role` unless `--insecure-no-auth` is passed; a token without a role claim (and no `anon_role`) is a 401; unknown config-file keys are an error; TLS follows the DSN's `sslmode` with certificate verification; the DSN password is redacted from logs |
+| **Secure defaults** | `pgvis serve` and `pgvis_lib::Builder` fail closed without `jwt_secret` or `anon_role` unless opted into `--insecure-no-auth` / `.insecure_no_auth()`; `pgvis serve` binds `127.0.0.1` with concurrency/body caps; `max_rows` defaults to `1000`; both TOML files and `PGVIS_*` env vars reject unknown keys; `/pgvis/cache` diagnostics and verbose errors are off by default; `GET /healthz` provides unauthenticated liveness |
 | **Fast by design** | On Postgres, BEGIN, role/claims, the pre-request hook, and the query go out as one pipelined flight, then COMMIT. Table reads forward Postgres's JSON text as bytes; bulk inserts bind one JSON parameter (`json_populate_recordset`); an exhausted pool returns 503 |
 | **A library, not just a server** | Embed pgvis in any Rust application via `pgvis-lib::Builder` |
 
@@ -94,6 +94,7 @@ Seven crates, all dependencies pointing inward to the I/O-free core:
 ## Next Steps
 
 <CardGrid>
+  <LinkCard title="Production Security" href="/guides/security" description="Hardening Postgres, JWT, DDoS limits, MCP, and embeddings" />
   <LinkCard title="Quick Start" href="/quickstart" description="Get running in 5 minutes" />
   <LinkCard title="Installation" href="/installation" description="Cargo, Nix, and the CLI reference" />
   <LinkCard title="REST API Guide" href="/guides/rest-api" description="The full query DSL reference" />

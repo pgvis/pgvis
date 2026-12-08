@@ -216,7 +216,27 @@ pub(crate) fn create_pool(dsn: &str, pool_cfg: &PoolConfig) -> Result<Pool, Erro
     let pg = cfg
         .get_pg_config()
         .map_err(|_| Error::Introspection("invalid PostgreSQL configuration".into()))?;
+    warn_on_downgradable_tls(&pg);
     create_pool_config(pg, pool_cfg)
+}
+
+fn warn_on_downgradable_tls(pg: &tokio_postgres::Config) {
+    use tokio_postgres::config::{Host, SslMode};
+    if pg.get_ssl_mode() == SslMode::Require {
+        return;
+    }
+    let has_remote = pg.get_hosts().iter().any(|h| match h {
+        Host::Tcp(host) => !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"),
+        #[cfg(unix)]
+        Host::Unix(_) => false,
+    });
+    if has_remote {
+        tracing::warn!(
+            sslmode = ?pg.get_ssl_mode(),
+            "PostgreSQL DSN targets a non-loopback host without sslmode=require; \
+             connections are vulnerable to plaintext downgrade (MITM)"
+        );
+    }
 }
 
 pub(crate) fn create_pool_config(

@@ -29,13 +29,18 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::extract::{DefaultBodyLimit, Extension};
 use futures::StreamExt;
 use pgvis_core::Config;
 use pgvis_core::backend::Backend;
 use pgvis_core::error::Error;
 use pgvis_core::pubsub::{PubSubBackend, PubSubConfig, PubSubErrorCode, PubSubMessage};
 use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
+
+use crate::routing::VerifiedAuth;
 
 // ---------------------------------------------------------------------------
 // PubSubHub — the in-process coordinator
@@ -56,6 +61,8 @@ pub struct PubSubHub {
     subscriber_count: AtomicUsize,
     /// Subscriber count per identity key, for `max_subscribers_per_identity`.
     identity_counts: std::sync::Mutex<HashMap<String, usize>>,
+    /// Shutdown signal that cancels the dispatch loop and active SSE streams.
+    shutdown: CancellationToken,
     dispatch_task: OnceLock<tokio::task::AbortHandle>,
 }
 
@@ -97,6 +104,18 @@ impl PubSubHub {
         backend: Arc<dyn PubSubBackend>,
         config: PubSubConfig,
     ) -> Result<Arc<Self>, Error> {
+        Self::new_with_shutdown(backend, config, CancellationToken::new()).await
+    }
+
+    /// Create a new hub wired to a shared shutdown [`CancellationToken`].
+    ///
+    /// Cancelling `shutdown` stops the dispatch loop and terminates all active
+    /// SSE subscriber streams so graceful server shutdown completes promptly.
+    pub async fn new_with_shutdown(
+        backend: Arc<dyn PubSubBackend>,
+        config: PubSubConfig,
+        shutdown: CancellationToken,
+    ) -> Result<Arc<Self>, Error> {
         let config = Arc::new(config);
 
         let hub = Arc::new(Self {
@@ -105,11 +124,12 @@ impl PubSubHub {
             channels: Mutex::new(HashMap::new()),
             subscriber_count: AtomicUsize::new(0),
             identity_counts: std::sync::Mutex::new(HashMap::new()),
+            shutdown: shutdown.clone(),
             dispatch_task: OnceLock::new(),
         });
 
         // Start the dispatch task that reads from the backend notification stream
-        let dispatch = tokio::spawn(dispatch_loop(Arc::downgrade(&hub), backend));
+        let dispatch = tokio::spawn(dispatch_loop(Arc::downgrade(&hub), backend, shutdown));
         let _ = hub.dispatch_task.set(dispatch.abort_handle());
 
         Ok(hub)
@@ -173,14 +193,28 @@ impl PubSubHub {
             identity,
             active: true,
         };
+        // Fast path: channel already exists — subscribe without holding the
+        // mutex across any backend I/O.
+        {
+            let mut channels = self.channels.lock().await;
+            if let Some(state) = channels.get_mut(channel) {
+                state.local_subscribers += 1;
+                let rx = state.tx.subscribe();
+                reservation.active = false;
+                return Ok(rx);
+            }
+        }
+
+        // First subscriber for this channel — issue LISTEN WITHOUT holding
+        // `self.channels` so slow network/backpressure never stalls unrelated
+        // channels or `dispatch_loop`.
+        self.backend.listen(channel).await?;
+
         let mut channels = self.channels.lock().await;
         let rx = if let Some(state) = channels.get_mut(channel) {
             state.local_subscribers += 1;
             state.tx.subscribe()
         } else {
-            // First subscriber for this channel — issue LISTEN
-            self.backend.listen(channel).await?;
-
             let (tx, rx) = broadcast::channel(self.config.channel_buffer_size.max(16));
             channels.insert(
                 channel.to_string(),
@@ -244,21 +278,25 @@ impl PubSubHub {
 
     /// Unsubscribe a subscription made with [`subscribe_as`](Self::subscribe_as).
     pub async fn unsubscribe_as(&self, channel: &str, identity: Option<&str>) {
-        let mut channels = self.channels.lock().await;
-        let should_unlisten = if let Some(state) = channels.get_mut(channel) {
-            state.local_subscribers = state.local_subscribers.saturating_sub(1);
-            self.subscriber_count.fetch_sub(1, Ordering::AcqRel);
-            self.release_identity(identity);
-            if state.local_subscribers == 0 {
-                channels.remove(channel);
-                true
+        let should_unlisten = {
+            let mut channels = self.channels.lock().await;
+            if let Some(state) = channels.get_mut(channel) {
+                state.local_subscribers = state.local_subscribers.saturating_sub(1);
+                self.subscriber_count.fetch_sub(1, Ordering::AcqRel);
+                self.release_identity(identity);
+                if state.local_subscribers == 0 {
+                    channels.remove(channel);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
-        } else {
-            false
         };
 
+        // Release `self.channels` before issuing UNLISTEN so backend I/O never
+        // blocks other channels or the dispatch loop.
         if should_unlisten {
             if let Err(e) = self.backend.unlisten(channel).await {
                 tracing::warn!(channel = %channel, error = %e, "UNLISTEN failed");
@@ -355,21 +393,36 @@ impl Drop for PubSubHub {
 /// sender is stable across reconnects). If it ever ends or fails to open, the
 /// loop re-opens it after a short delay so the hub never becomes a zombie that
 /// holds subscribers but delivers nothing.
-async fn dispatch_loop(hub: Weak<PubSubHub>, backend: Arc<dyn PubSubBackend>) {
+async fn dispatch_loop(
+    hub: Weak<PubSubHub>,
+    backend: Arc<dyn PubSubBackend>,
+    shutdown: CancellationToken,
+) {
     loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
         match backend.notification_stream().await {
             Ok(mut stream) => {
-                while let Some(msg) = stream.next().await {
-                    let Some(hub) = hub.upgrade() else {
-                        return;
-                    };
-                    let channels = hub.channels.lock().await;
-                    if let Some(state) = channels.get(&msg.channel) {
-                        // Broadcast to local subscribers — ignore "no receivers".
-                        let _ = state.tx.send(msg);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        next = stream.next() => {
+                            let Some(msg) = next else {
+                                break;
+                            };
+                            let Some(hub) = hub.upgrade() else {
+                                return;
+                            };
+                            let channels = hub.channels.lock().await;
+                            if let Some(state) = channels.get(&msg.channel) {
+                                // Broadcast to local subscribers — ignore "no receivers".
+                                let _ = state.tx.send(msg);
+                            }
+                            // Messages for channels with no local subscribers are dropped
+                            // (they can arrive briefly during UNLISTEN propagation).
+                        }
                     }
-                    // Messages for channels with no local subscribers are dropped
-                    // (they can arrive briefly during UNLISTEN propagation).
                 }
                 tracing::warn!("pub/sub dispatch stream ended; re-opening");
             }
@@ -377,7 +430,10 @@ async fn dispatch_loop(hub: Weak<PubSubHub>, backend: Arc<dyn PubSubBackend>) {
                 tracing::error!(error = %e, "failed to open pub/sub notification stream; retrying");
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
     }
 }
 
@@ -396,30 +452,47 @@ pub struct PubSubState {
 }
 
 /// The verified caller: the [`ExecContext`](pgvis_core::ExecContext) its
-/// database work runs under, and its key for the per-identity subscriber cap.
+/// database work runs under, its key for the per-identity subscriber cap, and
+/// any JWT expiration deadline for SSE streams.
 struct Caller {
     ctx: pgvis_core::ExecContext,
     identity: Option<String>,
+    jwt_exp_epoch_secs: Option<u64>,
 }
 
-/// Verify the JWT exactly as the data API does and keep the identity.
-///
-/// Returns `Err(Response)` (401/500) when the request is unauthenticated and no
-/// anonymous role is configured. When `jwt_secret` is unset, all requests pass
-/// as the anonymous role (same as the data API's anonymous mode).
+/// Verify the JWT exactly as the data API does (or reuse middleware-verified
+/// auth) and extract identity + expiration.
 fn authorize_pubsub(
     state: &PubSubState,
     headers: &axum::http::HeaderMap,
+    pre_verified: Option<VerifiedAuth>,
 ) -> Result<Caller, axum::response::Response> {
-    let auth = crate::routing::verify_jwt(headers, &state.config)?;
-    // Role + `sub`. Callers without a `sub` (anonymous ones) have no identity
-    // to tell apart: sharing one slot pool would cap every anonymous client
-    // together, so they are bounded by `max_subscribers` alone.
+    let auth = match pre_verified {
+        Some(a) => a,
+        None => crate::routing::verify_jwt(headers, &state.config)?,
+    };
+    // Role + `sub` for per-identity subscriber caps. Authenticated JWTs that
+    // omit `sub` still share a per-role fallback key so one token cannot bypass
+    // per-identity caps; unauthenticated anonymous callers (`!authenticated`)
+    // remain bounded by `max_subscribers` so distinct anonymous clients don't
+    // collide on a single per-identity slot.
     let identity = auth
         .claims
         .as_ref()
         .and_then(|c| c.get("sub"))
-        .map(|sub| format!("{}\0{sub}", auth.role.as_deref().unwrap_or("")));
+        .map(|sub| format!("{}\0{sub}", auth.role.as_deref().unwrap_or("")))
+        .or_else(|| {
+            if auth.authenticated {
+                Some(format!("jwt-nosub\0{}", auth.role.as_deref().unwrap_or("")))
+            } else {
+                None
+            }
+        });
+    let jwt_exp_epoch_secs = auth
+        .claims
+        .as_ref()
+        .and_then(|c| c.get("exp"))
+        .and_then(|v| v.as_u64());
     // Pub/sub statements may NOTIFY or call a volatile authorize function, so
     // they are mutations (never routed to a read replica).
     let ctx = crate::routing::build_exec_context(
@@ -428,30 +501,62 @@ fn authorize_pubsub(
         &pgvis_core::Preferences::default(),
         true,
     );
-    Ok(Caller { ctx, identity })
+    Ok(Caller {
+        ctx,
+        identity,
+        jwt_exp_epoch_secs,
+    })
+}
+
+/// Compute the SSE connection deadline from `max_sse_duration_secs` and the
+/// caller's JWT `exp` claim (whichever comes sooner).
+fn compute_sse_deadline(
+    max_sse_duration_secs: u64,
+    jwt_exp_epoch_secs: Option<u64>,
+) -> Option<tokio::time::Instant> {
+    let now_instant = tokio::time::Instant::now();
+    let max_dur = (max_sse_duration_secs > 0).then(|| Duration::from_secs(max_sse_duration_secs));
+    let jwt_dur = jwt_exp_epoch_secs.map(|exp| {
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Duration::from_secs(exp.saturating_sub(now_epoch))
+    });
+
+    let effective = match (max_dur, jwt_dur) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    effective.map(|d| now_instant + d)
 }
 
 /// SSE subscribe handler: `GET /pubsub/{channel}`
 ///
 /// Returns a Server-Sent Events stream that yields messages from the specified
-/// channel. The connection stays open until the client disconnects.
+/// channel. The connection stays open until the client disconnects, the JWT
+/// expires, `max_sse_duration_secs` elapses, or the server shuts down.
 ///
 /// Sends periodic `: keepalive` comments to prevent proxy timeouts.
 pub async fn handle_subscribe(
     axum::extract::State(state): axum::extract::State<PubSubState>,
     axum::extract::Path(channel): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
+    auth: Option<Extension<VerifiedAuth>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let caller = match authorize_pubsub(&state, &headers) {
+    let caller = match authorize_pubsub(&state, &headers, auth.map(|Extension(a)| a)) {
         Ok(caller) => caller,
         Err(resp) => return resp,
     };
     let hub = state.hub;
+    let verbose = state.config.verbose_errors;
 
     if let Err(e) = hub.config().validate_channel(&channel) {
-        return error_response(&e);
+        return error_response(&e, verbose);
     }
     if let Err(e) = pgvis_core::pubsub::authorize(
         &*state.backend,
@@ -462,18 +567,23 @@ pub async fn handle_subscribe(
     )
     .await
     {
-        return error_response(&e);
+        return error_response(&e, verbose);
     }
 
     // Validate and subscribe
     let rx = match hub.subscribe_as(&channel, caller.identity.as_deref()).await {
         Ok(rx) => rx,
         Err(e) => {
-            return error_response(&e);
+            return error_response(&e, verbose);
         }
     };
 
-    let keepalive_secs = hub.config().keepalive_interval_secs;
+    let keepalive_secs = hub.config().keepalive_interval_secs.max(1);
+    let deadline = compute_sse_deadline(
+        hub.config().max_sse_duration_secs,
+        caller.jwt_exp_epoch_secs,
+    );
+    let shutdown = hub.shutdown.clone();
     let hub_clone = hub.clone();
     let channel_clone = channel.clone();
 
@@ -481,6 +591,8 @@ pub async fn handle_subscribe(
     let stream = make_sse_stream(
         rx,
         keepalive_secs,
+        deadline,
+        shutdown,
         hub_clone,
         channel_clone,
         caller.identity,
@@ -488,8 +600,9 @@ pub async fn handle_subscribe(
 
     let headers = [
         (http::header::CONTENT_TYPE, "text/event-stream"),
-        (http::header::CACHE_CONTROL, "no-cache"),
+        (http::header::CACHE_CONTROL, "private, no-cache, no-store"),
         (http::header::CONNECTION, "keep-alive"),
+        (http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
 
     (headers, axum::body::Body::from_stream(stream)).into_response()
@@ -528,11 +641,13 @@ impl Drop for SseSubscription {
 fn make_sse_stream(
     rx: broadcast::Receiver<PubSubMessage>,
     keepalive_secs: u64,
+    deadline: Option<tokio::time::Instant>,
+    shutdown: CancellationToken,
     hub: Arc<PubSubHub>,
     channel: String,
     identity: Option<String>,
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, std::convert::Infallible>> {
-    let keepalive_interval = std::time::Duration::from_secs(keepalive_secs);
+    let keepalive_interval = Duration::from_secs(keepalive_secs.max(1));
 
     // The guard lives in the stream's state; dropping the stream drops it.
     let guard = SseSubscription {
@@ -542,41 +657,57 @@ fn make_sse_stream(
     };
 
     futures::stream::unfold(
-        (rx, guard, keepalive_interval),
-        |(mut rx, guard, interval)| async move {
-            loop {
-                tokio::select! {
-                    result = rx.recv() => {
-                        match result {
-                            Ok(msg) => {
-                                let json = serde_json::to_string(&msg).unwrap_or_default();
-                                let event = format!("event: message\ndata: {json}\n\n");
-                                return Some((
-                                    Ok(bytes::Bytes::from(event)),
-                                    (rx, guard, interval),
-                                ));
-                            }
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                tracing::debug!(skipped = n, "SSE subscriber lagged");
-                                let comment = format!(": lagged {n} messages\n\n");
-                                return Some((
-                                    Ok(bytes::Bytes::from(comment)),
-                                    (rx, guard, interval),
-                                ));
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                // Stream ends; `guard` drops here → unsubscribe.
-                                return None;
-                            }
+        (rx, guard, keepalive_interval, deadline, shutdown),
+        |(mut rx, guard, interval, deadline, shutdown)| async move {
+            if shutdown.is_cancelled() {
+                return None;
+            }
+            if let Some(d) = deadline {
+                if tokio::time::Instant::now() >= d {
+                    return None;
+                }
+            }
+
+            let wait_for_deadline = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                _ = shutdown.cancelled() => None,
+                _ = wait_for_deadline => None,
+                result = rx.recv() => {
+                    match result {
+                        Ok(msg) => {
+                            let json = serde_json::to_string(&msg).unwrap_or_default();
+                            let event = format!("event: message\ndata: {json}\n\n");
+                            Some((
+                                Ok(bytes::Bytes::from(event)),
+                                (rx, guard, interval, deadline, shutdown),
+                            ))
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::debug!(skipped = n, "SSE subscriber lagged");
+                            let comment = format!(": lagged {n} messages\n\n");
+                            Some((
+                                Ok(bytes::Bytes::from(comment)),
+                                (rx, guard, interval, deadline, shutdown),
+                            ))
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            // Stream ends; `guard` drops here → unsubscribe.
+                            None
                         }
                     }
-                    _ = tokio::time::sleep(interval) => {
-                        let comment = bytes::Bytes::from_static(b": keepalive\n\n");
-                        return Some((
-                            Ok(comment),
-                            (rx, guard, interval),
-                        ));
-                    }
+                }
+                _ = tokio::time::sleep(interval) => {
+                    let comment = bytes::Bytes::from_static(b": keepalive\n\n");
+                    Some((
+                        Ok(comment),
+                        (rx, guard, interval, deadline, shutdown),
+                    ))
                 }
             }
         },
@@ -596,20 +727,34 @@ pub async fn handle_publish(
     axum::extract::State(state): axum::extract::State<PubSubState>,
     axum::extract::Path(channel): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
+    auth: Option<Extension<VerifiedAuth>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let caller = match authorize_pubsub(&state, &headers) {
+    let caller = match authorize_pubsub(&state, &headers, auth.map(|Extension(a)| a)) {
         Ok(caller) => caller,
         Err(resp) => return resp,
     };
+
+    if state.config.read_only {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            axum::Json(serde_json::json!({
+                "error": "server is in read-only mode; publishing is not permitted",
+                "code": "PGRST303",
+            })),
+        )
+            .into_response();
+    }
 
     let payload = match std::str::from_utf8(&body) {
         Ok(s) => s.to_string(),
         Err(_) => {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
+                [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
                 axum::Json(serde_json::json!({
                     "error": "payload must be valid UTF-8"
                 })),
@@ -627,26 +772,49 @@ pub async fn handle_publish(
     )
     .await
     {
-        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
-        Err(e) => error_response(&e),
+        Ok(()) => (
+            [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            axum::Json(serde_json::json!({"ok": true})),
+        )
+            .into_response(),
+        Err(e) => error_response(&e, state.config.verbose_errors),
     }
 }
 
 /// Status handler: `GET /pubsub`
 ///
 /// Returns the current pub/sub status including active channels and subscriber counts.
+/// When an `authorize_function` is configured for per-tenant channel ACLs, status
+/// is hidden unless `config.diagnostics_enabled = true` so tenants cannot enumerate
+/// other tenants' active channel names.
 pub async fn handle_status(
     axum::extract::State(state): axum::extract::State<PubSubState>,
     headers: axum::http::HeaderMap,
+    auth: Option<Extension<VerifiedAuth>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     // Status exposes channel names and subscriber counts, so it requires the same
     // authentication as subscribe/publish when JWT is configured.
-    if let Err(resp) = authorize_pubsub(&state, &headers) {
+    if let Err(resp) = authorize_pubsub(&state, &headers, auth.map(|Extension(a)| a)) {
         return resp;
     }
+    if state.hub.config().authorize_function.is_some() && !state.config.diagnostics_enabled {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            axum::Json(serde_json::json!({
+                "error": "Pub/sub channel listing is disabled when authorize_function is configured",
+                "code": "PGRST303",
+            })),
+        )
+            .into_response();
+    }
     let status = state.hub.status().await;
-    axum::Json(status).into_response()
+    (
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        axum::Json(status),
+    )
+        .into_response()
 }
 
 /// Build the pub/sub router.
@@ -662,6 +830,8 @@ pub fn build_pubsub_router(
 ) -> axum::Router {
     use axum::routing::{get, post};
 
+    let body_limit = hub.config().max_payload_bytes.max(1024);
+    let auth_state = crate::routing::jwt_middleware_state(config.clone());
     let state = PubSubState {
         hub,
         config,
@@ -672,6 +842,11 @@ pub fn build_pubsub_router(
         .route("/", get(handle_status))
         .route("/{channel}", get(handle_subscribe))
         .route("/{channel}", post(handle_publish))
+        .layer(DefaultBodyLimit::max(body_limit))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            crate::routing::jwt_config_auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -680,20 +855,34 @@ pub fn build_pubsub_router(
 // ---------------------------------------------------------------------------
 
 /// Convert a pgvis Error into an HTTP error response.
-fn error_response(err: &Error) -> axum::response::Response {
+fn error_response(err: &Error, verbose: bool) -> axum::response::Response {
     use axum::response::IntoResponse;
 
     let (status_u16, code) = (err.http_status(), err.code().as_str());
-
     let status = axum::http::StatusCode::from_u16(status_u16)
         .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
 
+    if status.is_server_error() {
+        tracing::error!(code = %code, error = %err, "pub/sub request failed with 5xx");
+    }
+
+    let message = if !verbose && status.is_server_error() {
+        "Pub/sub service error".to_string()
+    } else {
+        err.to_string()
+    };
+
     let body = serde_json::json!({
-        "error": err.to_string(),
+        "error": message,
         "code": code,
     });
 
-    (status, axum::Json(body)).into_response()
+    (
+        status,
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        axum::Json(body),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------

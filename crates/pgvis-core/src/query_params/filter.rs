@@ -195,7 +195,12 @@ fn list_body(input: &mut &str) -> Result<Vec<String>> {
         match ch {
             '\\' if in_quotes => escape_next = true,
             '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => values.push(std::mem::take(&mut current)),
+            ',' if !in_quotes => {
+                if values.len() + 1 >= super::common::MAX_IN_LIST_ITEMS {
+                    return Err(ContextError::new());
+                }
+                values.push(std::mem::take(&mut current));
+            }
             _ => current.push(ch),
         }
     }

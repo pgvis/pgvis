@@ -35,8 +35,14 @@ use pgvis_core::cache::SchemaCache;
 use pgvis_core::dialect::{self, Dialect};
 use pgvis_core::error::Error;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_rusqlite::Connection;
+
+/// Maximum concurrent queued requests waiting on SQLite execution.
+const SQLITE_MAX_WAITERS: usize = 256;
+
+/// Wait timeout before failing SQLite admission with 503.
+const SQLITE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// PRAGMAs applied to every connection on open.
 const INIT_PRAGMAS: &str = "\
@@ -48,18 +54,31 @@ const INIT_PRAGMAS: &str = "\
     PRAGMA temp_store = MEMORY;\
 ";
 
+/// PRAGMAs applied to reader connections on open (enforces read-only access).
+const READER_INIT_PRAGMAS: &str = "\
+    PRAGMA journal_mode = WAL;\
+    PRAGMA busy_timeout = 5000;\
+    PRAGMA synchronous = NORMAL;\
+    PRAGMA foreign_keys = ON;\
+    PRAGMA cache_size = -64000;\
+    PRAGMA temp_store = MEMORY;\
+    PRAGMA query_only = ON;\
+";
+
 /// The SQLite backend — implements [`Backend`] for SQLite databases.
 ///
 /// Uses a single writer connection (serialized via mutex) and a pool of
-/// reader connections for concurrent GET requests. All connections run in
-/// WAL mode for maximum concurrency.
+/// read-only reader connections for concurrent GET requests. All connections
+/// run in WAL mode with bounded waiter admission.
 pub struct SqliteBackend {
     /// Single writer connection, serialized via async mutex.
     writer: Arc<Mutex<Connection>>,
-    /// Pool of reader connections for concurrent reads.
+    /// Pool of read-only reader connections for concurrent reads.
     readers: Vec<Connection>,
     /// Round-robin index for reader selection.
     reader_idx: AtomicUsize,
+    /// Bounded admission semaphore so queues cannot grow unbounded under load.
+    admission: Arc<Semaphore>,
 }
 
 impl SqliteBackend {
@@ -119,9 +138,7 @@ impl SqliteBackend {
             })?;
 
             reader
-                .call(|conn| {
-                    conn.execute_batch(INIT_PRAGMAS)
-                })
+                .call(|conn| conn.execute_batch(READER_INIT_PRAGMAS))
                 .await
                 .map_err(|e| Error::Introspection(format!("failed to init reader {i}: {e}")))?;
 
@@ -132,6 +149,7 @@ impl SqliteBackend {
             writer: Arc::new(Mutex::new(writer)),
             readers,
             reader_idx: AtomicUsize::new(0),
+            admission: Arc::new(Semaphore::new(SQLITE_MAX_WAITERS)),
         })
     }
 
@@ -180,6 +198,13 @@ impl Backend for SqliteBackend {
         let params = params.to_vec();
         let ctx = ctx.clone();
         Box::pin(async move {
+            let _permit = tokio::time::timeout(
+                SQLITE_WAIT_TIMEOUT,
+                self.admission.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| Error::Introspection("SQLite execution queue deadline exceeded".into()))?
+            .map_err(|_| Error::Introspection("SQLite backend closed".into()))?;
             if ctx.is_mutation {
                 let writer = self.writer.lock().await;
                 execute::execute_query(&writer, &ctx, &sql, &params).await

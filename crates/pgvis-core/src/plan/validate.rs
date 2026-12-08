@@ -89,26 +89,80 @@ pub fn validate_dialect_support(request: &ApiRequest, dialect: &Dialect) -> Resu
         ));
     }
 
-    // Reject array operators on backends that don't support them
     for filter in &request.filters {
-        match filter.operator {
-            Operator::Contains | Operator::ContainedBy if !dialect.supports_array_ops => {
-                return Err(Error::Unsupported(format!(
-                    "Array containment operator '{}' is not supported on this backend",
-                    match filter.operator {
-                        Operator::Contains => "cs",
-                        Operator::ContainedBy => "cd",
-                        _ => unreachable!(),
-                    }
-                )));
-            }
-            Operator::Overlap if !dialect.supports_array_ops => {
-                return Err(Error::Unsupported(
-                    "Overlap operator 'ov' is not supported on this backend".to_string(),
-                ));
-            }
-            _ => {}
+        validate_filter_dialect(filter, dialect)?;
+    }
+
+    for tree in &request.logic_filters {
+        validate_logic_tree_dialect(tree, dialect)?;
+    }
+
+    Ok(())
+}
+
+fn validate_logic_tree_dialect(
+    tree: &crate::query_params::LogicTree,
+    dialect: &Dialect,
+) -> Result<(), Error> {
+    let nodes = match tree {
+        crate::query_params::LogicTree::And(n) | crate::query_params::LogicTree::Or(n) => n,
+    };
+    for node in nodes {
+        validate_logic_node_dialect(node, dialect)?;
+    }
+    Ok(())
+}
+
+fn validate_logic_node_dialect(
+    node: &crate::query_params::LogicNode,
+    dialect: &Dialect,
+) -> Result<(), Error> {
+    match node {
+        crate::query_params::LogicNode::Filter(f) => validate_filter_dialect(f, dialect),
+        crate::query_params::LogicNode::Tree(t) => validate_logic_tree_dialect(t, dialect),
+        crate::query_params::LogicNode::Not(inner) => validate_logic_node_dialect(inner, dialect),
+    }
+}
+
+fn validate_filter_dialect(
+    filter: &crate::query_params::Filter,
+    dialect: &Dialect,
+) -> Result<(), Error> {
+    if filter.quantifier.is_some() && !dialect.supports_quantifiers {
+        return Err(Error::Unsupported(
+            "Quantified comparison operators (any/all) are not supported on this backend"
+                .to_string(),
+        ));
+    }
+
+    match filter.operator {
+        Operator::Contains | Operator::ContainedBy if !dialect.supports_array_ops => {
+            return Err(Error::Unsupported(format!(
+                "Array containment operator '{}' is not supported on this backend",
+                match filter.operator {
+                    Operator::Contains => "cs",
+                    Operator::ContainedBy => "cd",
+                    _ => unreachable!(),
+                }
+            )));
         }
+        Operator::Overlap if !dialect.supports_array_ops => {
+            return Err(Error::Unsupported(
+                "Overlap operator 'ov' is not supported on this backend".to_string(),
+            ));
+        }
+        Operator::StrictlyLeft
+        | Operator::StrictlyRight
+        | Operator::NotExtendsRight
+        | Operator::NotExtendsLeft
+        | Operator::Adjacent
+            if !dialect.supports_range_ops =>
+        {
+            return Err(Error::Unsupported(
+                "Range operators are not supported on this backend".to_string(),
+            ));
+        }
+        _ => {}
     }
 
     Ok(())

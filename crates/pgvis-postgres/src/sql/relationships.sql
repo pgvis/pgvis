@@ -57,5 +57,5 @@ AND traint.conparentid = 0
 -- overlap, not equality: not usable as a plain key. to_jsonb keeps this valid
 -- before PG18, where pg_constraint has no conperiod column.
 AND NOT COALESCE((to_jsonb(traint)->>'conperiod')::bool, false)
-AND (ns1.oid = ANY($1::regnamespace[]) OR ns2.oid = ANY($1::regnamespace[]))
+AND ns1.oid = ANY($1::regnamespace[]) AND ns2.oid = ANY($1::regnamespace[])
 ORDER BY traint.conrelid, traint.conname

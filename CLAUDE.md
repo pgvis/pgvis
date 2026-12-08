@@ -34,5 +34,8 @@ Transform tasks into verifiable goals:
 
 ## Development
 
-- check for relevant rust crates 
-- for launching terminal tasks Use "nix develop" 
+- Check for relevant Rust crates already in `Cargo.lock` before adding new dependencies.
+- For launching terminal tasks (cargo, rustc, postgres, node/npm), use `nix develop -c ...`.
+- Workspace crates: `pgvis-core` (I/O-free engine), `pgvis-postgres`, `pgvis-sqlite`, `pgvis-router`, `pgvis-mcp`, `pgvis-lib` (`Builder` facade), `pgvis-server` (`pgvis` CLI).
+- Run unit + SQLite + CLI tests: `nix develop -c cargo test --lib --workspace && nix develop -c cargo test --test integration -p pgvis-sqlite && nix develop -c cargo test --bin pgvis -p pgvis-server`.
+- Website (`website/`): Astro + Starlight (`cd website && nix develop .. -c npm run build`).

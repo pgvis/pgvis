@@ -33,15 +33,11 @@ pub async fn query_tables(
     client: &Client,
     schemas: &[String],
 ) -> Result<IndexMap<QualifiedIdentifier, Table>, Error> {
-    // Use prepare_typed to explicitly tell Postgres the param is TEXT[].
-    // Without this, Postgres infers regnamespace[] from the cast in the SQL,
-    // and tokio-postgres can't serialize String into regnamespace.
-    let stmt = client
-        .prepare_typed(TABLES_SQL, &[Type::TEXT_ARRAY])
-        .await
-        .map_err(|e| Error::Introspection(format!("tables query prepare failed: {e}")))?;
+    // Use unnamed query_typed to explicitly tell Postgres the param is TEXT[]
+    // without creating a named prepared statement (safe behind PgBouncer
+    // transaction pooling).
     let rows = client
-        .query(&stmt, &[&schemas])
+        .query_typed(TABLES_SQL, &[(&schemas, Type::TEXT_ARRAY)])
         .await
         .map_err(|e| Error::Introspection(format!("tables query failed: {e}")))?;
 

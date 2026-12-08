@@ -8,20 +8,20 @@ const milestones = [
   {
     phase: "Today",
     status: "shipped",
-    title: "REST, OpenAPI, MCP on Postgres &amp; SQLite",
-    body: "Working from `main`: REST + OpenAPI on both Postgres and SQLite, MCP tools generated from the same introspected schema, the I/O-free engine, and the `pgvis-lib` `Builder` facade.",
+    title: "REST, OpenAPI, MCP (stdio &amp; Streamable HTTP), Pub/Sub",
+    body: "Working from `main`: REST + OpenAPI on Postgres 17/18 and SQLite, MCP tools over stdio and JWT-authenticated Streamable HTTP, LISTEN/NOTIFY SSE pub/sub, lag-aware read replicas, in-memory HMAC-SHA256 data cache, and the `pgvis-lib` `Builder` facade.",
   },
   {
     phase: "Hardening",
-    status: "in-progress",
-    title: "MCP stdio polish",
-    body: "Tighten the MCP stdio surface: error handling, tool descriptions, schema discovery. Works with any MCP client.",
+    status: "shipped",
+    title: "Production security &amp; DDoS hardening",
+    body: "Fail-closed `Builder` and CLI auth, strict TOML and `PGVIS_*` env validation, `allowed_roles`/`jwt_iss`/`jwt_require_exp`, MCP Origin/Host/session caps, SQLite statement timeouts, bounded caches and concurrency limits.",
   },
   {
     phase: "Next",
     status: "planned",
-    title: "MCP over SSE",
-    body: "Server-Sent Events transport for MCP, so agents can stream alongside the existing stdio and Streamable-HTTP options.",
+    title: "Per-role OpenAPI &amp; Prometheus observability",
+    body: "Role-filtered OpenAPI (`FollowPrivileges`), deep `/pgvis/ready` readiness probes, and native Prometheus metrics emission.",
   },
   {
     phase: "1.0",
@@ -40,7 +40,7 @@ const statusLabels: Record<string, string> = {
 
 <Layout
   title="Vision &amp; Roadmap — pgvis"
-  description="Where pgvis is going: a hardened MCP surface, MCP over SSE, a stable embed API — all open source under Apache-2.0."
+  description="Where pgvis is going: production security, per-role OpenAPI, observability, and a stable embed API — open source under Apache-2.0 OR MIT."
 >
   <main>
     <section class="hero">
@@ -52,8 +52,8 @@ const statusLabels: Record<string, string> = {
         </h1>
         <p class="subtitle">
           pgvis is an I/O-free Rust engine that turns Postgres and SQLite into MCP, REST, and OpenAPI.
-          The roadmap below is concrete and code-driven — built in the open, under the Apache-2.0
-          license.
+          The roadmap below is concrete and code-driven — built in the open, dual-licensed under
+          Apache-2.0 OR MIT.
         </p>
         <div class="cta-group">
           <a href="https://github.com/pgvis/pgvis" class="btn btn-primary" rel="noopener">
@@ -74,7 +74,7 @@ const statusLabels: Record<string, string> = {
           <h2>Milestones to 1.0</h2>
           <p class="section-sub">
             pgvis is in beta — no git tags or release notes have been cut yet, so what's "shipped" below means
-            "lives on `main` and is exercised by the test suite." Each row is a concrete piece of work, not a
+            "lives on <code>main</code> and is exercised by the test suite." Each row is a concrete piece of work, not a
             marketing line.
           </p>
         </div>
@@ -93,7 +93,7 @@ const statusLabels: Record<string, string> = {
           ))}
         </ol>
         <p class="vision-source">
-          Source: <a href="https://github.com/pgvis/pgvis" rel="noopener">commits on `main`</a>
+          Source: <a href="https://github.com/pgvis/pgvis" rel="noopener">commits on <code>main</code></a>
         </p>
       </div>
     </section>

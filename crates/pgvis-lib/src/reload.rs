@@ -14,6 +14,10 @@ use tokio::sync::Notify;
 /// statements) to settle before re-introspecting once.
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// Minimum cooldown between consecutive automatic schema reloads so a storm of
+/// `NOTIFY pgrst` events cannot trigger continuous full-catalog introspections.
+const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Re-introspects the database and swaps in the new schema cache when the
 /// backend reports a schema change (Postgres: `NOTIFY pgrst, 'reload
 /// schema'`), or when asked to.
@@ -90,12 +94,14 @@ async fn reload(inner: &Inner) -> Result<(), Error> {
 
 async fn run(inner: Arc<Inner>) {
     let mut changes = inner.backend.watch_schema().await;
+    let mut last_reload: Option<tokio::time::Instant> = None;
     loop {
         // Wait for a notification or an explicit request.
         match &mut changes {
             Some(stream) => tokio::select! {
                 change = stream.next() => {
                     if change.is_none() {
+                        tracing::warn!("schema watch stream ended; automatic NOTIFY reloads disabled until restart");
                         changes = None; // the backend stopped watching
                         continue;
                     }
@@ -104,8 +110,15 @@ async fn run(inner: Arc<Inner>) {
             },
             None => inner.requested.notified().await,
         }
-        // Let a burst of changes settle, then reload once.
+        // Let a burst of changes settle, then enforce a minimum cooldown between
+        // consecutive introspections to prevent NOTIFY flood DoS.
         tokio::time::sleep(DEBOUNCE).await;
+        if let Some(prev) = last_reload {
+            let elapsed = prev.elapsed();
+            if elapsed < MIN_RELOAD_INTERVAL {
+                tokio::time::sleep(MIN_RELOAD_INTERVAL - elapsed).await;
+            }
+        }
         if let Some(stream) = &mut changes {
             // Bound draining even if an embedding backend produces notifications
             // continuously; introspection and task cancellation must make progress.
@@ -115,6 +128,7 @@ async fn run(inner: Arc<Inner>) {
                 }
             }
         }
+        last_reload = Some(tokio::time::Instant::now());
         match reload(&inner).await {
             Ok(()) => tracing::info!("schema cache reloaded"),
             Err(e) => {

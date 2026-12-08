@@ -15,13 +15,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use pgvis_core::backend::{Backend, ExecContext, QueryResult, TxEnd};
-use pgvis_core::config::OpenApiMode;
+use pgvis_core::backend::{Backend, ExecContext, QueryResult, TxEnd, validate_role_name};
+use pgvis_core::config::{JwtAlgorithm, OpenApiMode};
 use pgvis_core::plan::{ActionPlan, ApiRequest, RequestBody, RequestMethod, plan_request};
 use pgvis_core::preferences::{PreferTx, Preferences};
 use pgvis_core::query;
@@ -29,14 +30,89 @@ use pgvis_core::query_params::{self, CursorSpec, LogicTree, OrderItem};
 use pgvis_core::select_ast::SelectItem;
 use pgvis_core::{Config, Dialect, Error, SchemaCache};
 use serde::de::DeserializeOwned;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::data_cache::DataCache;
 use crate::openapi;
 use crate::response;
 
-// ---------------------------------------------------------------------------
-// AppState
-// ---------------------------------------------------------------------------
+/// Minimum length (bytes) for symmetric HMAC JWT secrets (HS256/HS384/HS512).
+///
+/// Mirrors PostgREST's 32-byte minimum to prevent weak/empty signing secrets.
+const MIN_HMAC_SECRET_BYTES: usize = 32;
+
+/// Pre-parsed JWT decoding key and validation rules, built once from [`Config`].
+#[derive(Clone)]
+pub(crate) struct JwtVerifier {
+    decoding_key: jsonwebtoken::DecodingKey,
+    validation: jsonwebtoken::Validation,
+}
+
+impl JwtVerifier {
+    pub(crate) fn from_config(config: &Config) -> Option<Result<Self, String>> {
+        let secret = config.jwt_secret.as_ref()?;
+        Some(Self::build(secret, config))
+    }
+
+    fn build(secret: &str, config: &Config) -> Result<Self, String> {
+        use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+
+        let algorithm = match config.jwt_algo {
+            JwtAlgorithm::HS256 => Algorithm::HS256,
+            JwtAlgorithm::HS384 => Algorithm::HS384,
+            JwtAlgorithm::HS512 => Algorithm::HS512,
+            JwtAlgorithm::RS256 => Algorithm::RS256,
+            JwtAlgorithm::EdDSA => Algorithm::EdDSA,
+        };
+
+        let decoding_key = match algorithm {
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+                if secret.len() < MIN_HMAC_SECRET_BYTES {
+                    return Err(format!(
+                        "HMAC jwt_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes long"
+                    ));
+                }
+                DecodingKey::from_secret(secret.as_bytes())
+            }
+            Algorithm::RS256 => DecodingKey::from_rsa_pem(secret.as_bytes())
+                .map_err(|e| format!("RS256 JWT public key (PEM) failed to parse: {e}"))?,
+            Algorithm::EdDSA => DecodingKey::from_ed_pem(secret.as_bytes())
+                .map_err(|e| format!("EdDSA JWT public key (PEM) failed to parse: {e}"))?,
+            _ => {
+                if secret.len() < MIN_HMAC_SECRET_BYTES {
+                    return Err(format!(
+                        "HMAC jwt_secret must be at least {MIN_HMAC_SECRET_BYTES} bytes long"
+                    ));
+                }
+                DecodingKey::from_secret(secret.as_bytes())
+            }
+        };
+
+        let mut validation = Validation::new(algorithm);
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.required_spec_claims = std::collections::HashSet::new();
+        if config.jwt_require_exp {
+            validation.required_spec_claims.insert("exp".to_string());
+        }
+        match &config.jwt_aud {
+            Some(aud) => {
+                validation.set_audience(&[aud]);
+                validation.required_spec_claims.insert("aud".to_string());
+            }
+            None => validation.validate_aud = false,
+        }
+        if let Some(ref iss) = config.jwt_iss {
+            validation.set_issuer(&[iss]);
+            validation.required_spec_claims.insert("iss".to_string());
+        }
+
+        Ok(Self {
+            decoding_key,
+            validation,
+        })
+    }
+}
 
 /// Shared application state, hot-swappable via `ArcSwap`.
 ///
@@ -55,6 +131,8 @@ pub struct AppState {
     pub backend: Arc<dyn Backend>,
     /// In-memory data cache for read responses (None when caching is disabled).
     pub data_cache: Option<Arc<DataCache>>,
+    /// Pre-parsed JWT verifier (None when `config.jwt_secret` is unset).
+    jwt_verifier: Arc<Option<Result<JwtVerifier, String>>>,
     /// Cached OpenAPI JSON, lazily populated and invalidated on schema reload.
     /// Tuple: (schema cache the spec was built from, serialized Value). The
     /// `Weak` pins that cache's allocation, so a reloaded cache can never reuse
@@ -73,18 +151,22 @@ pub struct AppState {
 /// the execution transaction, so row-level security and `current_setting(...)`
 /// logic behave exactly as they would for an authenticated HTTP request.
 ///
-/// Use [`CallerIdentity::anonymous`] for the default (anon) role.
+/// Use [`CallerIdentity::anonymous`] for trusted in-process callers that run
+/// under the database connection's default DSN role (with no `SET LOCAL ROLE`).
+/// To impersonate a specific database role (such as an unprivileged `anon`
+/// role), use [`CallerIdentity::with_role`].
 #[derive(Debug, Clone, Default)]
 pub struct CallerIdentity {
     /// Role to `SET LOCAL role` to (e.g. `Some("authenticated")`). `None` keeps
-    /// the connection's default role.
+    /// the connection's default DSN role.
     pub role: Option<String>,
     /// Raw JWT claims propagated as the `request.jwt.claims` GUC.
     pub claims: Option<serde_json::Value>,
 }
 
 impl CallerIdentity {
-    /// An anonymous caller — no role switch, no claims.
+    /// A trusted in-process caller using the connection's default DSN role
+    /// (no `SET LOCAL ROLE`, no JWT claims).
     pub fn anonymous() -> Self {
         Self::default()
     }
@@ -116,6 +198,7 @@ impl AppState {
         } else {
             None
         };
+        let jwt_verifier = Arc::new(JwtVerifier::from_config(&config));
 
         Self {
             cache,
@@ -123,6 +206,7 @@ impl AppState {
             dialect,
             backend,
             data_cache,
+            jwt_verifier,
             openapi_cache: Arc::new(std::sync::Mutex::new((std::sync::Weak::new(), None))),
         }
     }
@@ -193,33 +277,47 @@ impl AppState {
 
         // Build the execution context from the explicit caller identity rather
         // than from parsed HTTP headers.
+        let isolation_level = match &plan {
+            ActionPlan::Call(c) => c.function_info.isolation_level,
+            _ => None,
+        };
+        let tx_end = if self.config.tx_rollback_all {
+            Some(TxEnd::Rollback)
+        } else {
+            None
+        };
         let exec_ctx = ExecContext {
             role: caller.role.clone(),
             claims: caller.claims.clone(),
             pre_request: self.config.pre_request.clone(),
             statement_timeout: self.config.statement_timeout_ms,
-            tx_end: None,
+            tx_end,
             is_mutation: plan_writes(&plan),
             require_primary: !pgvis_core::plan::replica_read_eligible(&plan, &cache),
             raw_body,
             max_affected: None,
             single_row: false,
+            isolation_level,
+            search_path: build_search_path(&self.config),
+            timezone: None,
         };
 
         let result = self.backend.execute(&exec_ctx, &sql, &params).await?;
 
-        // Invalidate the data cache on a successful mutating call, mirroring the
+        // Invalidate the data cache on a committed mutating call, mirroring the
         // HTTP dispatch path. A volatile RPC may touch any table, so clear all.
-        if let Some(dc) = &self.data_cache {
-            match &plan {
-                ActionPlan::Mutate(mutate_plan) => dc.invalidate_table(&mutate_plan.target),
-                ActionPlan::Call(call_plan)
-                    if call_plan.function_info.volatility
-                        == pgvis_core::cache::Volatility::Volatile =>
-                {
-                    dc.invalidate_all()
+        if exec_ctx.tx_end != Some(TxEnd::Rollback) {
+            if let Some(dc) = &self.data_cache {
+                match &plan {
+                    ActionPlan::Mutate(mutate_plan) => dc.invalidate_table(&mutate_plan.target),
+                    ActionPlan::Call(call_plan)
+                        if call_plan.function_info.volatility
+                            == pgvis_core::cache::Volatility::Volatile =>
+                    {
+                        dc.invalidate_all()
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -450,6 +548,9 @@ impl AppState {
             raw_body,
             max_affected: None,
             single_row: false,
+            isolation_level: None,
+            search_path: build_search_path(&self.config),
+            timezone: None,
         };
 
         self.backend.execute(&exec_ctx, &sql, &sql_params).await
@@ -619,10 +720,146 @@ pub fn build_router(state: AppState) -> Router {
         }
     }
 
-    // Admin/diagnostic endpoint: cache stats and settings
-    router = router.route("/pgvis/cache", get(handle_cache_info));
+    // Admin/diagnostic endpoint: cache stats and pool status (opt-in only).
+    if state.config.diagnostics_enabled {
+        router = router.route("/pgvis/cache", get(handle_cache_info));
+    }
 
-    router.with_state(state)
+    // Authenticate every data/metadata route BEFORE Axum buffers JSON bodies
+    // or runs query/planning extractors.
+    let mut authed = router
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            jwt_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // Unauthenticated liveness probe for load balancers / orchestrators.
+    authed = authed.route("/healthz", get(handle_healthz));
+
+    if let Some(cors) = build_cors_layer(&state.config) {
+        authed = authed.layer(cors);
+    }
+
+    authed
+}
+
+/// Unauthenticated health check endpoint (`GET /healthz`).
+async fn handle_healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Json(serde_json::json!({ "status": "ok" })),
+    )
+}
+
+/// Build an opt-in CORS layer when `config.cors_allowed_origins` is non-empty.
+pub fn build_cors_layer(config: &Config) -> Option<CorsLayer> {
+    if config.cors_allowed_origins.is_empty() {
+        return None;
+    }
+
+    let allow_origin = if config.cors_allowed_origins.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        let origins: Vec<HeaderValue> = config
+            .cors_allowed_origins
+            .iter()
+            .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+            .collect();
+        if origins.is_empty() {
+            return None;
+        }
+        AllowOrigin::list(origins)
+    };
+
+    Some(
+        CorsLayer::new()
+            .allow_origin(allow_origin)
+            .allow_methods([
+                Method::GET,
+                Method::HEAD,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                http::header::AUTHORIZATION,
+                http::header::CONTENT_TYPE,
+                http::header::ACCEPT,
+                http::header::RANGE,
+                http::header::HeaderName::from_static("accept-profile"),
+                http::header::HeaderName::from_static("content-profile"),
+                http::header::HeaderName::from_static("prefer"),
+                http::header::HeaderName::from_static("mcp-session-id"),
+                http::header::HeaderName::from_static("mcp-protocol-version"),
+                http::header::HeaderName::from_static("last-event-id"),
+            ])
+            .expose_headers([
+                http::header::CONTENT_RANGE,
+                http::header::LOCATION,
+                http::header::HeaderName::from_static("preference-applied"),
+                http::header::HeaderName::from_static("x-next-cursor"),
+                http::header::HeaderName::from_static("mcp-session-id"),
+            ]),
+    )
+}
+
+/// Pre-body JWT authentication middleware for [`AppState`] routes.
+///
+/// Rejects unauthenticated/invalid requests before Axum buffers request bodies
+/// or parses query parameters, and stores the [`VerifiedAuth`] in request
+/// extensions so downstream handlers reuse it without re-verifying.
+pub async fn jwt_auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    match verify_jwt_with_cache(req.headers(), &state.config, &state.jwt_verifier) {
+        Ok(auth) => {
+            req.extensions_mut().insert(auth);
+            next.run(req).await
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// Opaque state for [`jwt_config_auth_middleware`], holding the server config
+/// and pre-parsed JWT verifier.
+#[derive(Clone)]
+pub struct JwtAuthState {
+    config: Arc<Config>,
+    verifier: Arc<Option<Result<JwtVerifier, String>>>,
+}
+
+/// Pre-body JWT authentication middleware backed by a standalone [`Config`]
+/// (used by `/pubsub` and `/mcp` mounts that don't hold [`AppState`]).
+pub async fn jwt_config_auth_middleware(
+    State(auth_state): State<JwtAuthState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    match verify_jwt_with_cache(req.headers(), &auth_state.config, &auth_state.verifier) {
+        Ok(auth) => {
+            req.extensions_mut().insert(auth);
+            next.run(req).await
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// Pre-parse the JWT verifier for standalone config-based middleware state.
+pub fn jwt_middleware_state(config: Arc<Config>) -> JwtAuthState {
+    let verifier = Arc::new(JwtVerifier::from_config(&config));
+    JwtAuthState { config, verifier }
 }
 
 // ---------------------------------------------------------------------------
@@ -636,13 +873,14 @@ async fn handle_table_with_schema(
     Path(params): Path<HashMap<String, String>>,
     headers: HeaderMap,
     Query(query_params): Query<Vec<(String, String)>>,
+    auth: Option<Extension<VerifiedAuth>>,
     body: Option<Json<serde_json::Value>>,
 ) -> Response {
     let schema = params.get("schema").cloned().unwrap_or_default();
     let target = params.get("target").cloned().unwrap_or_default();
     let request_method = http_method_to_request_method(&method);
 
-    dispatch_request(
+    dispatch_request_with_auth(
         &state,
         schema,
         target,
@@ -651,6 +889,7 @@ async fn handle_table_with_schema(
         &headers,
         &QueryParams(query_params),
         body.map(|b| b.0),
+        auth.map(|Extension(a)| a),
     )
     .await
 }
@@ -662,6 +901,7 @@ async fn handle_rpc_with_schema(
     Path(params): Path<HashMap<String, String>>,
     headers: HeaderMap,
     Query(query_params): Query<Vec<(String, String)>>,
+    auth: Option<Extension<VerifiedAuth>>,
     body: Option<Json<serde_json::Value>>,
 ) -> Response {
     let schema = params.get("schema").cloned().unwrap_or_default();
@@ -669,7 +909,7 @@ async fn handle_rpc_with_schema(
 
     // RPC accepts GET (immutable functions, args from query params) and POST (args from body)
     let request_method = http_method_to_request_method(&method);
-    dispatch_request(
+    dispatch_request_with_auth(
         &state,
         schema,
         function,
@@ -678,6 +918,7 @@ async fn handle_rpc_with_schema(
         &headers,
         &QueryParams(query_params),
         body.map(|b| b.0),
+        auth.map(|Extension(a)| a),
     )
     .await
 }
@@ -693,13 +934,14 @@ async fn handle_table_no_schema(
     Path(params): Path<HashMap<String, String>>,
     headers: HeaderMap,
     Query(query_params): Query<Vec<(String, String)>>,
+    auth: Option<Extension<VerifiedAuth>>,
     body: Option<Json<serde_json::Value>>,
 ) -> Response {
     let target = params.get("target").cloned().unwrap_or_default();
-    let schema = resolve_schema_from_headers(&headers, &state.config);
     let request_method = http_method_to_request_method(&method);
+    let schema = resolve_schema_from_headers(&headers, &request_method, &state.config);
 
-    dispatch_request(
+    dispatch_request_with_auth(
         &state,
         schema,
         target,
@@ -708,6 +950,7 @@ async fn handle_table_no_schema(
         &headers,
         &QueryParams(query_params),
         body.map(|b| b.0),
+        auth.map(|Extension(a)| a),
     )
     .await
 }
@@ -719,14 +962,15 @@ async fn handle_rpc_no_schema(
     Path(params): Path<HashMap<String, String>>,
     headers: HeaderMap,
     Query(query_params): Query<Vec<(String, String)>>,
+    auth: Option<Extension<VerifiedAuth>>,
     body: Option<Json<serde_json::Value>>,
 ) -> Response {
     let function = params.get("function").cloned().unwrap_or_default();
-    let schema = resolve_schema_from_headers(&headers, &state.config);
+    let request_method = http_method_to_request_method(&method);
+    let schema = resolve_schema_from_headers(&headers, &request_method, &state.config);
 
     // RPC accepts GET (immutable functions, args from query params) and POST (args from body)
-    let request_method = http_method_to_request_method(&method);
-    dispatch_request(
+    dispatch_request_with_auth(
         &state,
         schema,
         function,
@@ -735,6 +979,7 @@ async fn handle_rpc_no_schema(
         &headers,
         &QueryParams(query_params),
         body.map(|b| b.0),
+        auth.map(|Extension(a)| a),
     )
     .await
 }
@@ -744,12 +989,35 @@ async fn handle_rpc_no_schema(
 // ---------------------------------------------------------------------------
 
 /// Root endpoint handler — returns available schemas or the OpenAPI spec.
-async fn handle_root(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn handle_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth: Option<Extension<VerifiedAuth>>,
+) -> Response {
     // The OpenAPI spec and schema list describe every exposed table and
     // function: authenticate like the data API, so an anonymous caller can't
     // enumerate them on a deployment that requires auth.
-    if let Err(resp) = verify_jwt(&headers, &state.config) {
-        return resp;
+    let _auth = match auth {
+        Some(Extension(a)) => a,
+        None => match verify_jwt_with_cache(&headers, &state.config, &state.jwt_verifier) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        },
+    };
+
+    // When OpenAPI is disabled, hide both the OpenAPI spec and the root schema
+    // listing so the root endpoint does not advertise exposed schema names.
+    if state.config.openapi_mode == OpenApiMode::Disabled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "PGRST404",
+                "message": "OpenAPI spec is disabled",
+                "details": null,
+                "hint": null,
+            })),
+        )
+            .into_response();
     }
 
     // Check if the client accepts OpenAPI JSON
@@ -758,18 +1026,17 @@ async fn handle_root(State(state): State<AppState>, headers: HeaderMap) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    if accept.contains("application/openapi+json")
-        || accept.contains("application/vnd.pgrst.object")
-    {
-        // Check if OpenAPI is disabled
-        if state.config.openapi_mode == OpenApiMode::Disabled {
+    if accept.contains("application/openapi+json") {
+        // Fail closed if FollowPrivileges was requested rather than silently
+        // exposing every table/function regardless of role privileges.
+        if state.config.openapi_mode == OpenApiMode::FollowPrivileges {
             return (
-                StatusCode::NOT_FOUND,
+                StatusCode::NOT_IMPLEMENTED,
                 Json(serde_json::json!({
-                    "code": "PGRST404",
-                    "message": "OpenAPI spec is disabled",
+                    "code": "PGV001",
+                    "message": "openapi_mode=FollowPrivileges is not yet implemented",
                     "details": null,
-                    "hint": "Set openapi_mode to IgnorePrivileges or FollowPrivileges to enable.",
+                    "hint": "Use IgnorePrivileges or Disabled until per-role OpenAPI filtering is implemented.",
                 })),
             )
                 .into_response();
@@ -806,14 +1073,22 @@ async fn handle_root(State(state): State<AppState>, headers: HeaderMap) -> Respo
                 *guard = (Arc::downgrade(&cache), Some(val.clone()));
                 (StatusCode::OK, Json(val)).into_response()
             }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "code": "PGV500",
-                    "message": format!("Failed to serialize OpenAPI spec: {e}"),
-                })),
-            )
-                .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to serialize OpenAPI spec");
+                let msg = if state.config.verbose_errors {
+                    format!("Failed to serialize OpenAPI spec: {e}")
+                } else {
+                    "Failed to serialize OpenAPI spec".to_string()
+                };
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "code": "PGV500",
+                        "message": msg,
+                    })),
+                )
+                    .into_response()
+            }
         }
     } else {
         let resp = serde_json::json!({
@@ -829,29 +1104,54 @@ async fn handle_root(State(state): State<AppState>, headers: HeaderMap) -> Respo
 /// `GET /pgvis/cache` → JSON with stats (hits, misses, hit_rate, entries, invalidations),
 /// current settings (enabled, ttl_seconds, max_entries, cache_lists) and the
 /// connection pool's occupancy (`pool`: max_size, size, available, waiting).
-/// Authenticated like the data API.
-async fn handle_cache_info(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_jwt(&headers, &state.config) {
-        return resp;
+/// Mounted only when `config.diagnostics_enabled = true`; authenticated like
+/// the data API.
+async fn handle_cache_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth: Option<Extension<VerifiedAuth>>,
+) -> Response {
+    if auth.is_none() {
+        if let Err(resp) = verify_jwt_with_cache(&headers, &state.config, &state.jwt_verifier) {
+            return resp;
+        }
     }
     let settings = serde_json::json!({
         "enabled": state.config.cache.enabled,
         "ttl_seconds": state.config.cache.ttl_seconds,
         "max_entries": state.config.cache.max_entries,
+        "max_entry_bytes": state.config.cache.max_entry_bytes,
+        "max_total_bytes": state.config.cache.max_total_bytes,
         "cache_lists": state.config.cache.cache_lists,
     });
 
     let stats = state.data_cache.as_ref().map(|dc| dc.stats());
 
+    // Redact internal IP/port identifiers on auto-discovered readers unless
+    // verbose_errors is explicitly enabled.
+    let mut readers = state.backend.reader_pool_status();
+    if !state.config.verbose_errors {
+        for (idx, reader) in readers.iter_mut().enumerate() {
+            if !reader.is_primary && reader.id.contains(':') {
+                reader.id = format!("discovered-{idx}");
+            }
+        }
+    }
+
     let body = serde_json::json!({
         "settings": settings,
         "stats": stats,
         "pool": state.backend.pool_status(),
-        "readers": state.backend.reader_pool_status(),
+        "readers": readers,
         "replica_discovery": state.backend.replica_discovery_status(),
     });
 
-    (StatusCode::OK, Json(body)).into_response()
+    (
+        StatusCode::OK,
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Json(body),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -866,6 +1166,8 @@ async fn handle_cache_info(State(state): State<AppState>, headers: HeaderMap) ->
 /// 3. Render the plan to parameterised SQL via [`query::render`]
 /// 4. Execute via [`Backend::execute`] with transaction/role/claims
 /// 5. Format the [`QueryResult`] into an HTTP response
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 async fn dispatch_request(
     state: &AppState,
     schema: String,
@@ -876,15 +1178,74 @@ async fn dispatch_request(
     params: &QueryParams,
     body: Option<serde_json::Value>,
 ) -> Response {
+    dispatch_request_with_auth(state, schema, target, method, is_rpc, headers, params, body, None)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_request_with_auth(
+    state: &AppState,
+    schema: String,
+    target: String,
+    method: RequestMethod,
+    is_rpc: bool,
+    headers: &HeaderMap,
+    params: &QueryParams,
+    body: Option<serde_json::Value>,
+    verified_auth: Option<VerifiedAuth>,
+) -> Response {
+    let verbose = state.config.verbose_errors;
+
+    // Authorization first: reuse pre-verified auth from middleware or verify now.
+    let auth = match verified_auth {
+        Some(a) => a,
+        None => match verify_jwt_with_cache(headers, &state.config, &state.jwt_verifier) {
+            Ok(auth) => auth,
+            Err(response) => return response,
+        },
+    };
+
+    // Guard against browser simple-request CSRF on bodyless write/RPC calls:
+    // reject CORS-safelisted non-JSON Content-Types (text/plain, form-urlencoded,
+    // multipart/form-data) on mutating methods.
+    if matches!(
+        method,
+        RequestMethod::Post | RequestMethod::Patch | RequestMethod::Put
+    ) {
+        if let Some(ct) = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if matches!(
+                media.as_str(),
+                "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+            ) {
+                return (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                    Json(serde_json::json!({
+                        "code": "PGRST102",
+                        "message": "Unsupported Content-Type; use application/json",
+                        "details": null,
+                        "hint": null,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let cache = state.cache.load();
 
-    // Parse preferences early — needed for ExecContext and response formatting.
+    // Parse all Prefer headers (RFC 7240 allows multiple Prefer header lines).
     // `handling=strict` rejects unknown Prefer tokens with 400 (PGRST122).
-    let (mut preferences, unknown_prefs) = headers
-        .get("prefer")
-        .and_then(|v| v.to_str().ok())
-        .map(Preferences::parse)
-        .unwrap_or_default();
+    let (mut preferences, unknown_prefs) = Preferences::parse_all(
+        headers
+            .get_all("prefer")
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
 
     // `Prefer: tx=` is ignored unless the server opts in; drop it so it isn't
     // applied (build_exec_context) nor echoed in Preference-Applied.
@@ -895,19 +1256,15 @@ async fn dispatch_request(
     if preferences.handling == Some(pgvis_core::preferences::PreferHandling::Strict)
         && !unknown_prefs.is_empty()
     {
-        return response::format_error(&Error::Parse {
-            message: format!("Invalid preference: {}", unknown_prefs.join(", ")),
-            detail: None,
-            code: pgvis_core::error::ErrorCode::InvalidPreference,
-        });
+        return response::format_error_with_verbosity(
+            &Error::Parse {
+                message: format!("Invalid preference: {}", unknown_prefs.join(", ")),
+                detail: None,
+                code: pgvis_core::error::ErrorCode::InvalidPreference,
+            },
+            verbose,
+        );
     }
-
-    // Authorization first: verify the JWT BEFORE planning so unauthenticated
-    // requests can't enumerate schema/tables or consume planning work.
-    let auth = match verify_jwt(headers, &state.config) {
-        Ok(auth) => auth,
-        Err(response) => return response,
-    };
 
     // 1. Build the adapter-agnostic ApiRequest. Parse failures (malformed
     //    select/filter/order/logic/range) surface as 400 rather than being
@@ -923,13 +1280,13 @@ async fn dispatch_request(
         &preferences,
     ) {
         Ok(req) => req,
-        Err(err) => return response::format_error(&err),
+        Err(err) => return response::format_error_with_verbosity(&err, verbose),
     };
 
     // 2. Plan the request against the schema cache
     let plan = match plan_request(&api_request, &cache, &state.dialect, &state.config) {
         Ok(plan) => plan,
-        Err(err) => return response::format_error(&err),
+        Err(err) => return response::format_error_with_verbosity(&err, verbose),
     };
 
     // For Inspect plans: not yet implemented — return 501 (was misreporting 200).
@@ -960,13 +1317,13 @@ async fn dispatch_request(
         // Postgres path: CTE-wrapped SQL that returns body + page_total in one row
         match query::render(&plan, &state.dialect) {
             Ok(rendered) => rendered,
-            Err(err) => return response::format_error(&err),
+            Err(err) => return response::format_error_with_verbosity(&err, verbose),
         }
     } else {
         // SQLite path: render without CTE wrapping — executor assembles JSON
         match query::render_inner(&plan, &state.dialect) {
             Ok(rendered) => rendered,
-            Err(err) => return response::format_error(&err),
+            Err(err) => return response::format_error_with_verbosity(&err, verbose),
         }
     };
 
@@ -977,6 +1334,9 @@ async fn dispatch_request(
     let is_mutation = plan_writes(&plan);
     let mut exec_ctx = build_exec_context(&state.config, &auth, &preferences, is_mutation);
     exec_ctx.require_primary = !pgvis_core::plan::replica_read_eligible(&plan, &cache);
+    if let ActionPlan::Call(ref call_plan) = plan {
+        exec_ctx.isolation_level = call_plan.function_info.isolation_level;
+    }
     // Table reads are forwarded as the database's JSON text: no parse and
     // re-serialize. (RPC/mutation bodies are reshaped below, so stay parsed.)
     exec_ctx.raw_body = matches!(plan, ActionPlan::Read(_));
@@ -999,7 +1359,9 @@ async fn dispatch_request(
         None
     } else if let ActionPlan::Read(ref read_plan) = plan {
         state.data_cache.as_ref().and_then(|dc| {
-            dc.sync_schema(cache.built_at);
+            if !dc.sync_schema(cache.built_at) {
+                return None;
+            }
             dc.compute_key(
                 read_plan,
                 &sql,
@@ -1042,7 +1404,7 @@ async fn dispatch_request(
 
                 let request_offset = params.get("offset").and_then(|s| s.parse::<u64>().ok());
 
-                return response::format_response(
+                return response::format_response_for_caller(
                     &cached_result,
                     &method,
                     &preferences,
@@ -1050,6 +1412,7 @@ async fn dispatch_request(
                     request_offset,
                     cursor_column.as_deref(),
                     None,
+                    auth.authenticated,
                 );
             }
         }
@@ -1058,14 +1421,25 @@ async fn dispatch_request(
     // 5. Execute via backend
     let result = match state.backend.execute(&exec_ctx, &sql, &params_vec).await {
         Ok(result) => result,
-        Err(err) => return response::format_error(&err),
+        Err(err) => return response::format_error_with_verbosity(&err, verbose),
     };
 
     // 5b. A read can set response GUCs through a view or policy even without
     // a pre-request hook. Cached entries contain only body/counts: storing
     // such a result would drop its status or headers (including no-store and
-    // cookies) on the next hit. Keep customized responses on the live path.
-    if result.response_status.is_none() && result.response_headers.is_none() {
+    // cookies) on the next hit. Also skip caching reads that may have been
+    // served by a lagging read replica so stale replica data is never pinned
+    // in the shared in-memory cache.
+    let may_have_hit_replica = !exec_ctx.require_primary
+        && state
+            .backend
+            .reader_pool_status()
+            .iter()
+            .any(|r| !r.is_primary);
+    if result.response_status.is_none()
+        && result.response_headers.is_none()
+        && !may_have_hit_replica
+    {
         if let (Some(key), Some(dc)) = (&cache_key, &state.data_cache) {
             dc.store(
                 key,
@@ -1077,22 +1451,24 @@ async fn dispatch_request(
         }
     }
 
-    // 5c. Data cache: invalidate on writes. Mutations target a known table;
-    // volatile RPCs can modify anything, so they clear the whole cache.
-    if let Some(dc) = &state.data_cache {
-        match &plan {
-            ActionPlan::Mutate(mutate_plan) => {
-                dc.invalidate_table(&mutate_plan.target);
-                tracing::debug!(table = %mutate_plan.target, "data cache invalidated for table");
+    // 5c. Data cache: invalidate on committed writes. Mutations target a known
+    // table; volatile RPCs can modify anything, so they clear the whole cache.
+    if exec_ctx.tx_end != Some(TxEnd::Rollback) {
+        if let Some(dc) = &state.data_cache {
+            match &plan {
+                ActionPlan::Mutate(mutate_plan) => {
+                    dc.invalidate_table(&mutate_plan.target);
+                    tracing::debug!(table = %mutate_plan.target, "data cache invalidated for table");
+                }
+                ActionPlan::Call(call_plan)
+                    if call_plan.function_info.volatility
+                        == pgvis_core::cache::Volatility::Volatile =>
+                {
+                    dc.invalidate_all();
+                    tracing::debug!(function = %call_plan.function, "data cache invalidated (volatile RPC)");
+                }
+                _ => {}
             }
-            ActionPlan::Call(call_plan)
-                if call_plan.function_info.volatility
-                    == pgvis_core::cache::Volatility::Volatile =>
-            {
-                dc.invalidate_all();
-                tracing::debug!(function = %call_plan.function, "data cache invalidated (volatile RPC)");
-            }
-            _ => {}
         }
     }
 
@@ -1144,7 +1520,7 @@ async fn dispatch_request(
 
     let request_offset = params.get("offset").and_then(|s| s.parse::<u64>().ok());
 
-    response::format_response(
+    response::format_response_for_caller(
         &result,
         &method,
         &preferences,
@@ -1152,6 +1528,7 @@ async fn dispatch_request(
         request_offset,
         cursor_column.as_deref(),
         mutation.as_ref(),
+        auth.authenticated,
     )
 }
 
@@ -1326,53 +1703,76 @@ fn build_api_request(
     })
 }
 
-/// The result of JWT verification — either authenticated claims or anonymous.
-pub(crate) struct AuthResult {
-    /// The role to SET LOCAL to (from JWT claim or anon_role).
-    pub(crate) role: Option<String>,
+/// The result of HTTP JWT verification — either authenticated claims or anonymous.
+#[derive(Debug, Clone)]
+pub struct VerifiedAuth {
+    /// The role to `SET LOCAL ROLE` to (from JWT claim or `anon_role`).
+    pub role: Option<String>,
     /// The full JWT claims as a JSON value (for GUC propagation).
-    pub(crate) claims: Option<serde_json::Value>,
+    pub claims: Option<serde_json::Value>,
+    /// True when the caller presented a verified Bearer JWT.
+    pub authenticated: bool,
 }
 
-/// Verify the JWT from the Authorization header and extract role + claims.
-///
-/// Returns `Ok(AuthResult)` on success (including anonymous access when no JWT
-/// is required). Returns `Err(Response)` when auth fails and the request should
-/// be rejected immediately.
-pub(crate) fn verify_jwt(headers: &HeaderMap, config: &Config) -> Result<AuthResult, Response> {
-    // If no JWT secret is configured, all requests are anonymous
-    let secret = match &config.jwt_secret {
-        Some(s) => s,
+/// Public entry point to verify HTTP JWT authentication against [`Config`].
+pub fn verify_http_jwt(headers: &HeaderMap, config: &Config) -> Result<VerifiedAuth, Response> {
+    let verifier = JwtVerifier::from_config(config);
+    verify_jwt_with_cache(headers, config, &verifier)
+}
+
+/// Internal crate helper (keeps existing call sites compact).
+pub(crate) fn verify_jwt(headers: &HeaderMap, config: &Config) -> Result<VerifiedAuth, Response> {
+    verify_http_jwt(headers, config)
+}
+
+/// Verify the JWT from the Authorization header using a pre-parsed verifier.
+pub(crate) fn verify_jwt_with_cache(
+    headers: &HeaderMap,
+    config: &Config,
+    cached_verifier: &Option<Result<JwtVerifier, String>>,
+) -> Result<VerifiedAuth, Response> {
+    // If no JWT secret is configured, all requests are anonymous.
+    let verifier_res = match cached_verifier {
+        Some(res) => res,
         None => {
-            return Ok(AuthResult {
+            if let Some(ref anon) = config.anon_role {
+                if let Err(e) = validate_role_name(anon) {
+                    tracing::error!(error = %e, "configured anon_role is invalid");
+                    return Err(jwt_config_error(config.verbose_errors, &e.to_string()));
+                }
+            }
+            return Ok(VerifiedAuth {
                 role: config.anon_role.clone(),
                 claims: None,
+                authenticated: false,
             });
         }
     };
 
-    // Extract the Bearer token from the Authorization header
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        });
-
-    let token = match token {
-        Some(t) => t,
+    // Inspect the Authorization header strictly: if present, it MUST be a valid
+    // `Bearer <non-empty-token>` (case-insensitive scheme per RFC 6750/9110).
+    // Never silently downgrade a malformed Authorization header to `anon_role`.
+    let token = match headers.get(http::header::AUTHORIZATION) {
         None => {
-            // No token provided — use anonymous role if configured
-            if config.anon_role.is_some() {
-                return Ok(AuthResult {
-                    role: config.anon_role.clone(),
+            if let Some(ref anon) = config.anon_role {
+                if let Err(e) = validate_role_name(anon) {
+                    tracing::error!(error = %e, "configured anon_role is invalid");
+                    return Err(jwt_config_error(config.verbose_errors, &e.to_string()));
+                }
+                if !config.allowed_roles.is_empty()
+                    && !config.allowed_roles.iter().any(|r| r == anon)
+                {
+                    return Err(role_forbidden_error());
+                }
+                return Ok(VerifiedAuth {
+                    role: Some(anon.clone()),
                     claims: None,
+                    authenticated: false,
                 });
             }
-            // No anon role and no token — reject
             return Err((
                 StatusCode::UNAUTHORIZED,
+                [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
                 Json(serde_json::json!({
                     "code": "PGRST300",
                     "message": "JWT token required but not provided",
@@ -1382,71 +1782,34 @@ pub(crate) fn verify_jwt(headers: &HeaderMap, config: &Config) -> Result<AuthRes
             )
                 .into_response());
         }
-    };
-
-    // Build the decoding key based on the algorithm
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
-    use pgvis_core::config::JwtAlgorithm;
-
-    let algorithm = match config.jwt_algo {
-        JwtAlgorithm::HS256 => Algorithm::HS256,
-        JwtAlgorithm::HS384 => Algorithm::HS384,
-        JwtAlgorithm::HS512 => Algorithm::HS512,
-        JwtAlgorithm::RS256 => Algorithm::RS256,
-        JwtAlgorithm::EdDSA => Algorithm::EdDSA,
-    };
-
-    // For asymmetric algorithms a PEM parse failure is a configuration error —
-    // do NOT silently fall back to HMAC (that would let an attacker forge tokens
-    // by knowing the *public* key). HMAC algorithms use the shared secret.
-    let jwt_config_error = || {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "code": "PGRST301",
-                "message": "JWT verification is misconfigured",
-                "details": "The configured jwt_secret is not a valid PEM key for the selected algorithm",
-                "hint": "Provide a valid PEM public key for RS256/EdDSA, or use an HS* algorithm with a shared secret",
-            })),
-        )
-            .into_response()
-    };
-
-    let decoding_key = match algorithm {
-        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
-            DecodingKey::from_secret(secret.as_bytes())
+        Some(raw) => {
+            let Ok(auth_str) = raw.to_str() else {
+                return Err(malformed_auth_header_error());
+            };
+            let Some((scheme, rest)) = auth_str.split_once(' ') else {
+                return Err(malformed_auth_header_error());
+            };
+            let tok = rest.trim();
+            if !scheme.eq_ignore_ascii_case("bearer") || tok.is_empty() {
+                return Err(malformed_auth_header_error());
+            }
+            tok
         }
-        Algorithm::RS256 => match DecodingKey::from_rsa_pem(secret.as_bytes()) {
-            Ok(key) => key,
-            Err(e) => {
-                tracing::error!(error = %e, "RS256 JWT public key (PEM) failed to parse");
-                return Err(jwt_config_error());
-            }
-        },
-        Algorithm::EdDSA => match DecodingKey::from_ed_pem(secret.as_bytes()) {
-            Ok(key) => key,
-            Err(e) => {
-                tracing::error!(error = %e, "EdDSA JWT public key (PEM) failed to parse");
-                return Err(jwt_config_error());
-            }
-        },
-        _ => DecodingKey::from_secret(secret.as_bytes()),
     };
 
-    let mut validation = Validation::new(algorithm);
-    validation.validate_exp = true;
-    validation.validate_nbf = true;
-    // PostgREST ignores the `aud` claim unless `jwt-aud` is configured; without
-    // it, disable aud validation (jsonwebtoken 9 defaults it on), otherwise
-    // any token that carries an `aud` is rejected.
-    match &config.jwt_aud {
-        Some(aud) => validation.set_audience(&[aud]),
-        None => validation.validate_aud = false,
-    }
-    // Don't require specific claims beyond exp
-    validation.required_spec_claims = std::collections::HashSet::new();
+    let verifier = match verifier_res {
+        Ok(v) => v,
+        Err(reason) => {
+            tracing::error!(error = %reason, "JWT verification is misconfigured");
+            return Err(jwt_config_error(config.verbose_errors, reason));
+        }
+    };
 
-    match decode::<serde_json::Value>(token, &decoding_key, &validation) {
+    match jsonwebtoken::decode::<serde_json::Value>(
+        token,
+        &verifier.decoding_key,
+        &verifier.validation,
+    ) {
         Ok(token_data) => {
             let claims = token_data.claims;
             // Extract role from claims using the configured key
@@ -1460,33 +1823,66 @@ pub(crate) fn verify_jwt(headers: &HeaderMap, config: &Config) -> Result<AuthRes
             let Some(role) = role else {
                 return Err((
                     StatusCode::UNAUTHORIZED,
+                    [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
                     Json(serde_json::json!({
                         "code": "PGRST301",
                         "message": "JWT has no role claim and no anon_role is configured",
                         "details": null,
-                        "hint": format!("Add a `{}` claim to the token or set anon_role", config.role_claim_key),
+                        "hint": null,
                     })),
                 )
                     .into_response());
             };
 
-            Ok(AuthResult {
+            // Reject invalid or reserved roles such as `NONE` (which would reset
+            // the session back to the DSN connection's authenticator/owner role).
+            if let Err(e) = validate_role_name(&role) {
+                tracing::warn!(error = %e, "rejected invalid JWT role claim");
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                    Json(serde_json::json!({
+                        "code": "PGRST301",
+                        "message": "JWT role claim is invalid",
+                        "details": null,
+                        "hint": null,
+                    })),
+                )
+                    .into_response());
+            }
+
+            // Enforce explicit role allowlist if configured.
+            if !config.allowed_roles.is_empty()
+                && !config.allowed_roles.iter().any(|allowed| allowed == &role)
+            {
+                return Err(role_forbidden_error());
+            }
+
+            Ok(VerifiedAuth {
                 role: Some(role),
                 claims: Some(claims),
+                authenticated: true,
             })
         }
         Err(err) => {
             use jsonwebtoken::errors::ErrorKind;
+            tracing::debug!(error = %err, "JWT token verification failed");
             let (code, message) = match err.kind() {
                 ErrorKind::ExpiredSignature => ("PGRST302", "JWT token has expired"),
                 _ => ("PGRST301", "JWT token verification failed"),
             };
+            let details = if config.verbose_errors {
+                Some(err.to_string())
+            } else {
+                None
+            };
             Err((
                 StatusCode::UNAUTHORIZED,
+                [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
                 Json(serde_json::json!({
                     "code": code,
                     "message": message,
-                    "details": err.to_string(),
+                    "details": details,
                     "hint": null,
                 })),
             )
@@ -1495,20 +1891,82 @@ pub(crate) fn verify_jwt(headers: &HeaderMap, config: &Config) -> Result<AuthRes
     }
 }
 
+fn jwt_config_error(verbose: bool, reason: &str) -> Response {
+    let details = if verbose { Some(reason) } else { None };
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Json(serde_json::json!({
+            "code": "PGRST301",
+            "message": "JWT verification is misconfigured",
+            "details": details,
+            "hint": null,
+        })),
+    )
+        .into_response()
+}
+
+fn malformed_auth_header_error() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Json(serde_json::json!({
+            "code": "PGRST301",
+            "message": "Invalid Authorization header",
+            "details": null,
+            "hint": "Provide an Authorization: Bearer <token> header",
+        })),
+    )
+        .into_response()
+}
+
+fn role_forbidden_error() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Json(serde_json::json!({
+            "code": "PGRST303",
+            "message": "Role is not permitted",
+            "details": null,
+            "hint": null,
+        })),
+    )
+        .into_response()
+}
+
+/// Build the configured Postgres `search_path` (`schemas` + `extra_search_path`).
+pub(crate) fn build_search_path(config: &Config) -> Vec<String> {
+    let mut path = Vec::with_capacity(config.schemas.len() + config.extra_search_path.len());
+    for s in config
+        .schemas
+        .iter()
+        .chain(config.extra_search_path.iter())
+    {
+        if !s.is_empty() && !path.contains(s) {
+            path.push(s.clone());
+        }
+    }
+    path
+}
+
 /// Build an [`ExecContext`] from configuration, auth result, and request preferences.
 pub(crate) fn build_exec_context(
     config: &Config,
-    auth: &AuthResult,
+    auth: &VerifiedAuth,
     preferences: &Preferences,
     is_mutation: bool,
 ) -> ExecContext {
-    // `Prefer: tx=commit/rollback` is only honoured when the server opts in via
-    // `tx_allow_override`; otherwise the client cannot override transaction end.
+    // Enforce `tx_rollback_all` (server-wide rollback default) and opt-in
+    // `Prefer: tx=commit/rollback` when `tx_allow_override` is enabled.
     let tx_end = if config.tx_allow_override {
-        preferences.tx.and_then(|tx| match tx {
-            PreferTx::Commit => Some(TxEnd::Commit),
-            PreferTx::Rollback => Some(TxEnd::Rollback),
-        })
+        match preferences.tx {
+            Some(PreferTx::Commit) => Some(TxEnd::Commit),
+            Some(PreferTx::Rollback) => Some(TxEnd::Rollback),
+            None if config.tx_rollback_all => Some(TxEnd::Rollback),
+            None => None,
+        }
+    } else if config.tx_rollback_all {
+        Some(TxEnd::Rollback)
     } else {
         None
     };
@@ -1524,6 +1982,9 @@ pub(crate) fn build_exec_context(
         raw_body: false,
         max_affected: None,
         single_row: false,
+        isolation_level: None,
+        search_path: build_search_path(config),
+        timezone: preferences.timezone.clone(),
     }
 }
 
@@ -1722,11 +2183,24 @@ fn parse_cursor_from_params(params: &QueryParams) -> Option<CursorSpec> {
 
 /// Resolve the schema name from headers (when `schema_in_path = false`).
 ///
-/// Checks `Accept-Profile` header first, falls back to `config.routing.default_schema`.
-fn resolve_schema_from_headers(headers: &HeaderMap, config: &Config) -> String {
-    headers
-        .get("accept-profile")
-        .or_else(|| headers.get("content-profile"))
+/// Follows PostgREST semantics: read methods (`GET`/`HEAD`) check `Accept-Profile`
+/// first, while write methods (`POST`/`PUT`/`PATCH`/`DELETE`) check
+/// `Content-Profile` first; falls back to `config.routing.default_schema`.
+fn resolve_schema_from_headers(
+    headers: &HeaderMap,
+    method: &RequestMethod,
+    config: &Config,
+) -> String {
+    let is_write = matches!(
+        method,
+        RequestMethod::Post | RequestMethod::Put | RequestMethod::Patch | RequestMethod::Delete
+    );
+    let primary = if is_write {
+        headers.get("content-profile").or_else(|| headers.get("accept-profile"))
+    } else {
+        headers.get("accept-profile").or_else(|| headers.get("content-profile"))
+    };
+    primary
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
         .unwrap_or_else(|| config.routing.default_schema.clone())
@@ -2059,5 +2533,106 @@ mod tests {
         cfg.routing.prefix = "api".into();
         cfg.routing.default_schema = "public".into();
         assert_eq!(build_table_path(&cfg, "audit", "events"), "/api/audit/events");
+    }
+
+    #[test]
+    fn jwt_rejects_role_none_and_disallowed_roles() {
+        for bad_role in ["none", "NONE", "None", "", "bad role"] {
+            let headers = bearer(serde_json::json!({ "role": bad_role, "exp": exp() }));
+            let err = verify_jwt(&headers, &config(None, None))
+                .err()
+                .expect("invalid role must be rejected");
+            assert_eq!(err.status(), StatusCode::UNAUTHORIZED, "role={bad_role:?}");
+        }
+
+        let mut cfg = config(None, None);
+        cfg.allowed_roles = vec!["app_user".into()];
+        let denied = bearer(serde_json::json!({ "role": "postgres", "exp": exp() }));
+        assert_eq!(
+            verify_jwt(&denied, &cfg).err().unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let ok = bearer(serde_json::json!({ "role": "app_user", "exp": exp() }));
+        assert!(verify_jwt(&ok, &cfg).is_ok());
+    }
+
+    #[test]
+    fn jwt_requires_exp_by_default_and_aud_when_configured() {
+        // Missing exp is rejected when jwt_require_exp = true (default).
+        let no_exp = bearer(serde_json::json!({ "role": "app_user" }));
+        assert_eq!(
+            verify_jwt(&no_exp, &config(None, None)).err().unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Missing aud is rejected when jwt_aud is configured.
+        let no_aud = bearer(serde_json::json!({ "role": "app_user", "exp": exp() }));
+        assert_eq!(
+            verify_jwt(&no_aud, &config(None, Some("pgvis")))
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Missing iss is rejected when jwt_iss is configured.
+        let mut iss_cfg = config(None, None);
+        iss_cfg.jwt_iss = Some("https://auth.example.com".into());
+        assert_eq!(
+            verify_jwt(&no_aud, &iss_cfg).err().unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn jwt_rejects_short_hmac_secret_and_malformed_auth_header() {
+        let mut short_cfg = config(Some("web_anon"), None);
+        short_cfg.jwt_secret = Some("too-short".into());
+        let headers = bearer(serde_json::json!({ "role": "app_user", "exp": exp() }));
+        assert_eq!(
+            verify_jwt(&headers, &short_cfg).err().unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // Malformed Authorization header must NOT silently fall back to anon_role.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert_eq!(
+            verify_jwt(&bad_headers, &config(Some("web_anon"), None))
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Case-insensitive Bearer scheme works (e.g. BEARER).
+        let token = encode(
+            &Header::default(),
+            &serde_json::json!({ "role": "app_user", "exp": exp() }),
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap();
+        let mut upper = HeaderMap::new();
+        upper.insert("authorization", format!("BEARER {token}").parse().unwrap());
+        assert_eq!(
+            verify_jwt(&upper, &config(None, None))
+                .unwrap()
+                .role
+                .as_deref(),
+            Some("app_user")
+        );
+    }
+
+    #[test]
+    fn tx_rollback_all_sets_tx_end_rollback() {
+        let mut cfg = Config::default();
+        cfg.tx_rollback_all = true;
+        let auth = VerifiedAuth {
+            role: None,
+            claims: None,
+            authenticated: false,
+        };
+        let ctx = build_exec_context(&cfg, &auth, &Preferences::default(), true);
+        assert_eq!(ctx.tx_end, Some(TxEnd::Rollback));
     }
 }

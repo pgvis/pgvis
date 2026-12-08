@@ -26,7 +26,7 @@ const features = [
   },
   {
     title: "Safe by construction",
-    body: "Parameterized SQL only. JWT verification (HS256/384/512, RS256, EdDSA) with `exp`, `nbf` and optional audience checks, role switching, and Row-Level Security. Secure defaults: binds to loopback, refuses to start without auth unless you pass `--insecure-no-auth`, and a token without a role is a 401.",
+    body: "Parameterized SQL only. Pre-body JWT verification (HS256/384/512, RS256, EdDSA) with required `exp`, `nbf`, `jwt_aud`, `jwt_iss`, `allowed_roles`, role switching, and Row-Level Security across REST, Pub/Sub, and Streamable HTTP `/mcp`. Fail-closed defaults in both CLI and `pgvis-lib`.",
     icon: "shield",
   },
   {
@@ -92,7 +92,7 @@ const features = [
         <div class="hero-meta">
           <div class="hero-meta-item">
             <span class="hero-meta-label">License</span>
-            <span class="hero-meta-value">Apache-2.0</span>
+            <span class="hero-meta-value">Apache-2.0 OR MIT</span>
           </div>
           <div class="hero-meta-item">
             <span class="hero-meta-label">Language</span>
@@ -237,10 +237,18 @@ curl "http://localhost:3000/api/public/users?select=id,name&active=eq.true"`}</c
               <span>Embed in Rust</span>
             </div>
             <pre><code>{`use pgvis_lib::Builder;
+use pgvis_lib::pgvis_core::Config;
 
-// REST + MCP-over-HTTP router for axum::serve
-let router = Builder::new("postgres://localhost/mydb")
-    .schemas(vec!["public"])
+let config = Config {
+    schemas: vec!["api".into()],
+    jwt_secret: Some(std::env::var("PGVIS_JWT_SECRET")?),
+    anon_role: Some("web_anon".into()),
+    ..Default::default()
+};
+
+// REST + JWT-authenticated MCP-over-HTTP router
+let router = Builder::new(std::env::var("PGVIS_DSN")?)
+    .config(config)
     .with_mcp_http()
     .build()
     .await?;`}</code></pre>
@@ -290,7 +298,7 @@ let router = Builder::new("postgres://localhost/mydb")
 
     <section class="cta-bottom">
       <div class="container">
-        <h2>Open source. Apache-2.0.</h2>
+        <h2>Open source. Apache-2.0 OR MIT.</h2>
         <p>Contributions welcome — issues, PRs, and design feedback all land on GitHub.</p>
         <div class="cta-group">
           <a href="/introduction" class="btn btn-primary">Read the docs</a>

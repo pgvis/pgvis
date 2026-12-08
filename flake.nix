@@ -1,5 +1,5 @@
 {
-  description = "pgvis — Storyvis AI's Rust PostgREST port";
+  description = "pgvis — Rust PostgREST-compatible REST, OpenAPI, and MCP server";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";

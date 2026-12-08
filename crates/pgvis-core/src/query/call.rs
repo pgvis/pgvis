@@ -68,6 +68,10 @@ pub fn render_call(plan: &CallPlan, ctx: &mut RenderContext<'_>) -> Result<Strin
             out.push_str(" WHERE ");
             out.push_str(&wc);
         }
+        if let Some(gb) = fragment::render_group_by(&plan.returning, Some(alias), ctx) {
+            out.push_str(" GROUP BY ");
+            out.push_str(&gb);
+        }
         if let Some(ob) = fragment::render_order_clause(&plan.order, Some(alias), ctx) {
             out.push_str(" ORDER BY ");
             out.push_str(&ob);

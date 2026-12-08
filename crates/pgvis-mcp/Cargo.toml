@@ -14,7 +14,10 @@ workspace = true
 pgvis-core = { path = "../pgvis-core" }
 rmcp.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 axum.workspace = true
+http.workspace = true
+futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 arc-swap.workspace = true

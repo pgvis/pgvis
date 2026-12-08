@@ -136,13 +136,14 @@ Add to your Claude Desktop MCP configuration (`claude_desktop_config.json`):
   "mcpServers": {
     "mydb": {
       "command": "./target/release/pgvis",
-      "args": ["--dsn", "postgres://user@localhost/mydb", "mcp"]
+      "args": ["--dsn", "postgres://user@localhost/mydb", "mcp", "--read-only"],
+      "env": { "PGVIS_ANON_ROLE": "web_anon" }
     }
   }
 }
 ```
 
-Claude can now query your database using natural language — pgvis generates typed tools for every table and function. MCP tool calls run as `anon_role` (pass `"env": {"PGVIS_ANON_ROLE": "web_anon"}` in the entry); with no `anon_role` and no `jwt_secret` they run as the DSN's own role.
+Claude can now query your database using natural language — pgvis generates typed tools for every table and function. Always set a least-privilege `PGVIS_ANON_ROLE` (and `--read-only` when writes aren't needed); without `anon_role` or `jwt_secret`, stdio tool calls run as the DSN's own role.
 
 ### Read-only mode (safer for LLMs)
 
@@ -202,6 +203,7 @@ or send `SIGUSR1` to the `pgvis serve` process.
 ## Next Steps
 
 <CardGrid>
+  <LinkCard title="Production Security" href="/guides/security" description="PostgreSQL roles, RLS, JWTs, DDoS bounds, and MCP hardening" />
   <LinkCard title="Installation" href="/installation" description="Cargo, Nix, and the full CLI reference" />
   <LinkCard title="REST API Guide" href="/guides/rest-api" description="The full query DSL: filters, embedding, mutations, RPC" />
   <LinkCard title="MCP Guide" href="/guides/mcp" description="Tool generation, resources, transport options" />

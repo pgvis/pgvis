@@ -11,6 +11,7 @@ async fn components() -> pgvis_lib::Components {
     setup_test_db(&dsn).await;
     pgvis_lib::Builder::new(&dsn)
         .schemas(vec!["test".to_string()])
+        .insecure_no_auth()
         .build_components()
         .await
         .expect("failed to build components")
@@ -72,9 +73,10 @@ async fn unfiltered_or_malformed_delete_is_refused_and_deletes_nothing() {
 async fn mcp_metadata_is_not_an_authentication_bypass() {
     let dsn = test_dsn();
     setup_test_db(&dsn).await;
+    let secret = "metadata-regression-secret-at-least-32-bytes";
     let config = pgvis_lib::pgvis_core::Config {
         schemas: vec!["test".into()],
-        jwt_secret: Some("metadata-regression-secret".into()),
+        jwt_secret: Some(secret.into()),
         ..Default::default()
     };
     let components = pgvis_lib::Builder::new(&dsn)
@@ -91,47 +93,76 @@ async fn mcp_metadata_is_not_an_authentication_bypass() {
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap();
-    let initialized = client.post(&url).header("accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"auth-regression","version":"1"}}}))
-        .send().await.unwrap();
-    assert!(initialized.status().is_success());
-    let session = initialized.headers().get("mcp-session-id").unwrap().clone();
-    let _ = initialized.text().await.unwrap();
-    client
+
+    // Unauthenticated POST /mcp must be rejected at the HTTP auth layer
+    // before any MCP session is allocated.
+    let unauth = client
         .post(&url)
         .header("accept", "application/json, text/event-stream")
-        .header("mcp-session-id", &session)
-        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"auth-regression","version":"1"}}}))
         .send()
         .await
         .unwrap();
-    for (method, params) in [
-        ("tools/list", json!({})),
-        ("resources/list", json!({})),
-        ("resources/read", json!({"uri":"pgvis://schemas"})),
-    ] {
-        let response = client
-            .post(&url)
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-session-id", &session)
-            .json(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
-            .send()
-            .await
-            .unwrap();
-        let body = response.text().await.unwrap();
-        let message = body
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("data: ")
-                    .filter(|data| !data.trim().is_empty())
-            })
-            .unwrap_or(&body);
-        let message: serde_json::Value = serde_json::from_str(message)
-            .unwrap_or_else(|e| panic!("invalid MCP response {body:?}: {e}"));
-        assert!(
-            message.get("error").is_some(),
-            "unauthenticated {method} exposed metadata: {message}"
-        );
-    }
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Direct handle_tool_call without auth must also reject BEFORE tool-name parsing.
+    let denied = handle_tool_call(
+        &McpToolCall {
+            name: "totally_nonexistent_tool".into(),
+            arguments: json!({}),
+        },
+        &components.cache.load(),
+        &components.dialect,
+        &components.config,
+        &*components.backend,
+    )
+    .await;
+    assert!(denied.is_error);
+    let err_text = match &denied.content[0] {
+        pgvis_lib::pgvis_mcp::McpContent::Text { text } => text,
+    };
+    assert!(
+        err_text.contains("Anonymous access is disabled"),
+        "expected pre-auth denial, got: {err_text}"
+    );
+
+    // Cross-origin requests with an unlisted Origin header are rejected.
+    let user = std::env::var("USER").unwrap_or_else(|_| "postgres".into());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({ "role": user, "exp": exp }),
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let bad_origin = client
+        .post(&url)
+        .bearer_auth(&token)
+        .header("origin", "https://evil.example")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"auth-regression","version":"1"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Authenticated request without disallowed Origin succeeds.
+    let initialized = client
+        .post(&url)
+        .bearer_auth(&token)
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"auth-regression","version":"1"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        initialized.status().is_success(),
+        "got {}",
+        initialized.status()
+    );
     server.abort();
 }

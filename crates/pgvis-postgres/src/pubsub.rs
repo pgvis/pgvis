@@ -94,11 +94,25 @@ impl PgPubSub {
         config: &PubSubConfig,
         pool_config: &pgvis_core::config::PoolConfig,
     ) -> Result<Self, Error> {
-        let pool = ManagedPool::new(dsn, pool_config)?;
+        // Size down the dedicated publish pool (only used by trusted in-process
+        // PubSubBackend::publish; REST/MCP publish via the primary Backend pool)
+        // so enabling pub/sub does not double PostgreSQL connection consumption.
+        let mut publish_pool_cfg = pool_config.clone();
+        publish_pool_cfg.size = publish_pool_cfg.size.min(4).max(1);
+        if let Some(adaptive) = &mut publish_pool_cfg.adaptive {
+            adaptive.min_size = adaptive.min_size.min(publish_pool_cfg.size as usize).max(1);
+        }
+        let pool = ManagedPool::new(dsn, &publish_pool_cfg)?;
         let config = Arc::new(config.clone());
         let active: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        let (notify_tx, _) = broadcast::channel(config.channel_buffer_size.max(16));
+        // Generous internal fan-in ring so a burst on one channel doesn't drop
+        // unrelated channels before PubSubHub demuxes them to per-channel rings.
+        let ring_cap = config
+            .channel_buffer_size
+            .saturating_mul(16)
+            .clamp(256, 4096);
+        let (notify_tx, _) = broadcast::channel(ring_cap);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
 
         // Spawn the listener task
@@ -145,12 +159,19 @@ impl PubSubBackend for PgPubSub {
     fn listen(&self, channel: &str) -> BoxFuture<'_, Result<(), Error>> {
         let channel = channel.to_string();
         Box::pin(async move {
-            // Serialize active-set updates with command enqueueing so concurrent
-            // listen/unlisten or reconnect snapshots cannot diverge.
-            let mut active = self.active.lock().await;
-            self.send_command(PubSubCmd::Listen(channel.clone()))
-                .await?;
-            active.insert(channel);
+            // Validate before enqueueing so an invalid channel can never poison
+            // the reconnect loop's active set.
+            self.config.validate_channel(&channel)?;
+            {
+                let active = self.active.lock().await;
+                if active.contains(&channel) {
+                    return Ok(());
+                }
+            }
+            // Enqueue the LISTEN before inserting into `active` so a cancelled
+            // or timed-out send never leaves a phantom channel in `active`.
+            self.send_command(PubSubCmd::Listen(channel.clone())).await?;
+            self.active.lock().await.insert(channel);
             Ok(())
         })
     }
@@ -373,16 +394,24 @@ async fn connection_event_loop(
         tokio::select! {
             _ = conn_tasks.join_next() => return false,
             command = cmd_rx.recv() => {
-                let (verb, channel) = match command {
-                    Some(PubSubCmd::Listen(channel)) => ("LISTEN", channel),
-                    Some(PubSubCmd::Unlisten(channel)) => ("UNLISTEN", channel),
+                match command {
+                    Some(PubSubCmd::Listen(channel)) => {
+                        let pg_channel = config.pg_channel(&channel);
+                        let query = format!("LISTEN \"{}\"", escape_ident_inner(&pg_channel));
+                        if let Err(error) = listener_command(client, &query).await {
+                            tracing::warn!(%error, verb = "LISTEN", "pub/sub listener command failed");
+                            return false;
+                        }
+                    }
+                    Some(PubSubCmd::Unlisten(channel)) => {
+                        let pg_channel = config.pg_channel(&channel);
+                        let query = format!("UNLISTEN \"{}\"", escape_ident_inner(&pg_channel));
+                        if let Err(error) = listener_command(client, &query).await {
+                            tracing::warn!(%error, verb = "UNLISTEN", "pub/sub listener command failed");
+                            return false;
+                        }
+                    }
                     None => return true,
-                };
-                let pg_channel = config.pg_channel(&channel);
-                let query = format!("{verb} \"{}\"", escape_ident_inner(&pg_channel));
-                if let Err(error) = listener_command(client, &query).await {
-                    tracing::warn!(%error, %verb, "pub/sub listener command failed");
-                    return false;
                 }
             }
         }

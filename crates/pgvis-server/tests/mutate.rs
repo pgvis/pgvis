@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{PgvisServer, assert_json, prefer, setup_test_db, test_dsn};
+use common::{PgvisServer, setup_test_db, test_dsn};
 use reqwest::StatusCode;
 use serde_json::json;
 use std::sync::OnceLock;

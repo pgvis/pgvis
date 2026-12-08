@@ -418,6 +418,7 @@ async fn streaming_discovery_routes_drains_recovers_and_fails_closed() {
     };
     let components = pgvis_lib::Builder::new(c.dsn(1))
         .config(config)
+        .insecure_no_auth()
         .build_components()
         .await
         .unwrap();

@@ -295,28 +295,26 @@ async fn mcp_call(base: &str, tool: &str, arguments: Value) -> Value {
 
 #[tokio::test]
 async fn mcp_pubsub_tools_hit_the_auth_guard() {
-    // Auth required and no anon role: the pub/sub tools must refuse like every
-    // other tool, before reaching the database.
+    // Auth required and no anon role: unauthenticated HTTP requests to /mcp are
+    // refused with 401 before initialize or tool execution, while a valid JWT
+    // executes under the caller's role and claims.
     let mut config = config();
     config.anon_role = None;
     let base = start(config).await;
     let channel = format!("public.{}", unique("c"));
 
-    for (tool, args) in [
-        (
-            "pubsub_publish",
-            json!({"channel": channel, "payload": "x"}),
-        ),
-        ("pubsub_channels", json!({})),
-    ] {
-        let resp = mcp_call(&base, tool, args).await;
-        assert_eq!(resp["result"]["isError"], true, "{tool}: {resp}");
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("Anonymous access is disabled"),
-            "{tool}: {text}"
-        );
-    }
+    let unauth = client()
+        .post(format!("{base}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "pubsub-test", "version": "0"}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     assert!(audit(&channel).await.is_empty());
 }
 

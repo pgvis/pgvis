@@ -203,28 +203,30 @@ fn render_rewritten_filter(
     ctx: &mut RenderContext<'_>,
 ) -> String {
     let negation = if filter.negated { "NOT " } else { "" };
-    let placeholder = push_filter_value(&filter.value, ctx);
 
     match rewrite {
         FilterRewrite::InstrFallback => {
-            // ILIKE → LOWER(col) LIKE LOWER(?)
+            // ILIKE → LOWER(col) LIKE LOWER(?) with PostgREST `*` → `%` conversion
+            let placeholder = push_filter_value_with_op(&filter.value, Some(&Operator::ILike), ctx);
             format!("{negation}LOWER({col}) LIKE LOWER({placeholder})")
         }
         FilterRewrite::GlobPattern => {
+            let placeholder = push_filter_value(&filter.value, ctx);
             // regex match → GLOB
             format!("{negation}{col} GLOB {placeholder}")
         }
         FilterRewrite::JsonArrayContains => {
+            let placeholder = push_filter_value(&filter.value, ctx);
             // @> → EXISTS (SELECT 1 FROM json_each(col) WHERE value = ?)
             format!("{negation}EXISTS (SELECT 1 FROM json_each({col}) WHERE value = {placeholder})")
         }
         FilterRewrite::JsonExtractFunction => {
+            let placeholder = push_filter_value(&filter.value, ctx);
             // -> / ->> → json_extract()
             format!("{negation}json_extract({col}, {placeholder})")
         }
         FilterRewrite::LikePattern(pattern) => {
             // Custom LIKE pattern
-            let _ = placeholder; // Don't use the original placeholder
             let p = ctx.push_param(Value::from(pattern.as_str()));
             format!("{negation}{col} LIKE {p}")
         }
@@ -484,7 +486,8 @@ fn render_cast(expr: &str, cast_type: &str, _ctx: &RenderContext<'_>) -> String 
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '[' | ']'))
         .collect();
-    if safe.is_empty() {
+    let safe = safe.trim();
+    if safe.is_empty() || !crate::query_params::select::is_safe_cast_type(safe) {
         expr.to_string()
     } else {
         format!("CAST({expr} AS {safe})")

@@ -1,7 +1,8 @@
 # Metrics and Health
 
-The design below remains proposed except for `Backend::pool_status()` and the
-`pool` field of `GET /pgvis/cache`. PostgreSQL snapshots now include the current
+The design below remains proposed except for `GET /healthz` (unauthenticated
+liveness), `Backend::pool_status()`, and the opt-in `GET /pgvis/cache`
+(`diagnostics_enabled = true`) endpoint. PostgreSQL snapshots now include the current
 adaptive limit (`max_size`), configured ceiling (`hard_max_size`), occupancy and
 waiters, plus cumulative checkout attempts/errors/rejections/wait microseconds,
 query completions/errors/cancellations/execution microseconds, and AIMD
@@ -27,7 +28,7 @@ exporter) and as the standalone `pgvis` binary.
 - Integrators get pgvis's own numbers (requests, latency, pool, cache, replicas,
   pub/sub) and the database's vital signs through **one typed Rust API** and
   **one HTTP endpoint**, with Prometheus naming.
-- A host that already exports metrics (svstudio installs
+- A host that already exports metrics (e.g. via
   `metrics-exporter-prometheus`) gets pgvis's metrics **with zero glue**.
 - Liveness and readiness endpoints a load balancer or Kubernetes can use.
 - Bounded, predictable cost: nothing when disabled, a fixed small load when on.
@@ -73,7 +74,7 @@ flowchart TB
     host(["Host exporter<br/>e.g. Prometheus"])
     api["<b>Metrics::snapshot</b>"]
     http(["GET /pgvis/metrics<br/>JSON or Prometheus text"])
-    rust(["Rust callers, e.g. svstudio"])
+    rust(["Rust callers (embedded hosts)"])
     ready(["GET /pgvis/ready"])
 
     ev --> facade --> host
@@ -89,7 +90,7 @@ flowchart TB
 1. **Event sites** call the [`metrics`](https://docs.rs/metrics) crate macros
    (`counter!`, `gauge!`, `histogram!`). It is a facade: with no recorder
    installed they are no-ops, and pgvis-the-library never installs one. A host
-   that installs a recorder (svstudio already does) receives every pgvis metric
+   that installs a recorder receives every pgvis metric
    under the `pgvis_` prefix. The standalone binary installs the Prometheus
    recorder itself.
 2. The same event sites also update a small **`MetricsRegistry`** owned by
@@ -268,11 +269,11 @@ with text or per-object detail off.
 
 | Phase | Scope | Effort (est.) | Acceptance |
 |---|---|---|---|
-| **P1: pgvis metrics** | `MetricsRegistry` + facade emission at request, pool (`Checkout`), cache, auth, replica and pub/sub sites; `Metrics::snapshot()`; `GET /pgvis/metrics` JSON + Prometheus text; `metrics.auth`; fold `/pgvis/cache` into it | 2–3 days | unit tests per counter; svstudio receives `pgvis_*` series with no code change once it bumps pgvis; benchmark shows < 1% throughput loss |
+| **P1: pgvis metrics** | `MetricsRegistry` + facade emission at request, pool (`Checkout`), cache, auth, replica and pub/sub sites; `Metrics::snapshot()`; `GET /pgvis/metrics` JSON + Prometheus text; `metrics.auth`; fold `/pgvis/cache` into it | 2–3 days | unit tests per counter; embedded hosts receive `pgvis_*` series with no code change; benchmark shows < 1% throughput loss |
 | **P2: health** | `/pgvis/health`, `/pgvis/ready` with reason codes; `Metrics::readiness()`; schema-cache age | 1 day | readiness flips on DB down, pool saturation, no eligible readers (integration tests with a killed/saturated backend) |
 | **P3: DB sampler (core)** | `DbSampler` on its own pool; server, connections, long work, locks, throughput, cache ratio, temp, sessions, wraparound, size, WAL/checkpointer, replication + slots; delta-based rates; per-query error isolation; `pg_monitor` handling | 3–4 days | integration tests on PG17 and PG18; works (degraded) without `pg_monitor`; sample time bounded by `statement_timeout` |
 | **P4: opt-in depth** | `pg_stat_statements` top-N, per-table vacuum stats, `pg_stat_io` (PG18 byte columns), `pg_aios`, MCP resource | 2 days | gated tests skip when the extension/version is missing |
-| **P5: docs + svstudio** | arch doc to `[Implemented]`; README section; svstudio: grant `pg_monitor` to the svapi role, add dashboards/alerts for the critical set (connections %, oldest xact, XID age %, replication lag, slot retention, 5xx rate, pool waiting) | 1 day | dashboards render from beta |
+| **P5: docs + dashboards** | arch doc to `[Implemented]`; README section; example Grafana dashboards/alerts for the critical set (connections %, oldest xact, XID age %, replication lag, slot retention, 5xx rate, pool waiting) | 1 day | dashboards render cleanly |
 
 P1 and P2 need no database privileges and can ship first; P3 depends on the
 `pg_monitor` decision.
@@ -280,12 +281,12 @@ P1 and P2 need no database privileges and can ship first; P3 depends on the
 ## Open decisions
 
 1. **Facade vs. own exporter.** Proposed: emit through the `metrics` facade
-   (svstudio's stack) *and* keep an internal registry for the pull API. The
+   *and* keep an internal registry for the pull API. The
    alternative, OpenTelemetry metrics, would suit OTel-native hosts but adds a
    heavier dependency; the facade has an OTel bridge if needed later.
 2. **Default auth for `/pgvis/metrics`.** Proposed `jwt` + `metrics_role`.
    Alternative: loopback-only listener by default in the binary.
-3. **Grant `pg_monitor` to pgvis's DSN role** in svstudio deployments (needed
-   for P3's full coverage; read-only, no data access).
+3. **Grant `pg_monitor` to pgvis's DSN role** when full DB sampling is desired
+   (needed for P3's full coverage; read-only, no data access).
 4. **Per-target labels** (table/function) default off: confirm, since some
    teams want per-endpoint latency and accept the cardinality.

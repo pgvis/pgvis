@@ -7,10 +7,9 @@ honest map of the road ahead, grounded in the current code.
 
 | Milestone | Surfaces | Backends | Theme |
 | ----------- | ---------- | ---------- | ------- |
-| 0.1 | REST + OpenAPI | Postgres | Execute boundary closed; first end-to-end queries (REST, integration-tested) |
-| 0.2 | + MCP (stdio) | Postgres | LLM tool exposure on real data |
-| 0.3 | + SQLite | Postgres + SQLite | Second backend validates the dialect abstraction |
-| 0.4 | MCP over SSE | both | Hosted-agent transport |
+| 0.1 *(shipped)* | REST + OpenAPI + MCP (stdio & Streamable HTTP) + Pub/Sub | Postgres + SQLite | Full end-to-end execution, RLS, replicas, caching, live reload |
+| 0.2 *(current)* | Security & production hardening | Postgres + SQLite | Fail-closed Builder, strict TOML/env validation, MCP HTTP JWT + Origin/Host/session hardening, DDoS caps |
+| 0.3 | Observability + per-role OpenAPI | both | Prometheus metrics, readiness probes, `FollowPrivileges` OpenAPI |
 | 1.0 | stable API | both | Semver-pin `build_app` + `Config` + `Backend` |
 
 ## Closed seams (previously gaps, now implemented)
@@ -26,11 +25,19 @@ These were previously listed as future work but are now fully operational:
 - **Mutation guards `[Closed]`** — `Prefer: max-affected` (with
   `handling=strict`) and singular-object mutations are checked before COMMIT
   and roll back on violation; `limit`/`offset` bound PATCH/DELETE.
-- **JWT/Auth enforcement `[Closed]`** — `verify_jwt()` in
-  [routing.rs](../crates/pgvis-router/src/routing.rs) decodes the JWT (checking
-  `jwt_aud` when set), extracts role + claims, and threads them into
-  `ExecContext` via `build_exec_context()`. REST and in-process calls (via
-  `CallerIdentity`) apply role switching; MCP runs as `anon_role`.
+- **JWT/Auth enforcement `[Closed]`** — pre-body JWT middleware in
+  [routing.rs](../crates/pgvis-router/src/routing.rs) verifies tokens (enforcing
+  `exp`, `nbf`, `jwt_aud`, `jwt_iss`, `allowed_roles`, 32+ byte HMAC secrets,
+  and rejecting `role = "none"`), extracts role + claims, and threads them into
+  `ExecContext` across REST, Pub/Sub, and Streamable HTTP `/mcp`.
+- **`tx_rollback_all`, `read_only`, `Prefer: timezone`, multi-`Prefer` `[Closed]`** —
+  `tx_rollback_all` is enforced across REST, MCP, and in-process RPC; `read_only`
+  blocks mutations across REST, MCP, and Pub/Sub; validated `Prefer: timezone`
+  is applied via `SET LOCAL TimeZone`; multiple `Prefer` headers are merged.
+- **Data cache `[Closed]`** — Table-scoped generation-based invalidation; keys
+  computed with 256-bit keyed HMAC-SHA256; byte budgets (`max_entry_bytes` /
+  `max_total_bytes`), view & replica-read exclusion, monotonic `sync_schema`,
+  and MCP write invalidation. See [09-data-cache.md](09-data-cache.md).
 - **Logic-tree query parsing `[Closed]`** — `and=`/`or=`/`not.and=`/`not.or=`
   parameters are parsed by `parse_logic_filters_from_params` in routing.rs and
   passed through to the planner and SQL builder.
@@ -72,14 +79,12 @@ These were previously listed as future work but are now fully operational:
   `Prefer: count=planned` and `count=estimated` need `EXPLAIN` parsing
   (Postgres-only) to extract the planner's row estimate without a full count.
 - **Computed relationship embedding.** `ResolvedJoin::Computed` exists in the plan
-  layer but the SQL builder emits a placeholder (`TRUE /* computed via fn */`).
-  Requires subquery wrapping: `LATERAL (SELECT fn(parent.*)) AS alias`.
+  layer and currently fails closed with `Error::Unsupported` rather than emitting
+  an unfiltered query. Requires subquery wrapping: `LATERAL (SELECT fn(parent.*)) AS alias`.
 - **Relation-scoped ordering.** REST `order` does not yet support
   `order=embed.column.asc` for ordering the parent by a child relation aggregate.
-- **Parsed but not applied.** `Prefer: timezone`, `missing` and `params` are
-  parsed but nothing consumes them; the
-  `plan_enabled` (EXPLAIN media type) and `tx_rollback_all` config flags are
-  likewise accepted but not acted on
+- **Parsed but not applied.** `Prefer: missing` and `Prefer: params`, plus the
+  `plan_enabled` (EXPLAIN media type) flag, are accepted but not yet wired
   ([preferences.rs](../crates/pgvis-core/src/preferences.rs),
   [config.rs](../crates/pgvis-core/src/config.rs)).
 
@@ -104,12 +109,12 @@ Some fields are still populated empty
 ## Backend and surface gaps
 
 - **OpenAPI richness.** Request/response JSON Schemas, per-column filter
-  parameters, RPC bodies, and `openapi_mode = FollowPrivileges` filtering remain
+  parameters, RPC bodies, and `openapi_mode = FollowPrivileges` filtering (currently
+  fails closed with `501 PGV001`) remain
   ([openapi.rs](../crates/pgvis-router/src/openapi.rs)).
-- **MCP caller identity.** MCP tool calls run as `anon_role` with no claims
-  ([tools.rs](../crates/pgvis-mcp/src/tools.rs)); passing a caller's token
-  through to `ExecContext` (as REST does) is not implemented, so hosted
-  deployments need an auth proxy in front of `/mcp`.
+- **MCP stdio per-call identity.** Streamable HTTP `/mcp` verifies Bearer JWTs
+  per request and threads role + claims into `ExecContext`; stdio transport has
+  no per-message token channel and executes as `anon_role`.
 
 ## Performance — remaining opportunities
 

@@ -61,8 +61,14 @@ pub mod types;
 
 // Primary embeddable APIs
 pub use server::McpServer;
-pub use transport::{serve_stdio, streamable_http_service};
+pub use transport::{
+    BoundedSessionManager, serve_stdio, streamable_http_service,
+    streamable_http_service_with_config,
+};
 
 // Existing APIs (still useful for custom integrations)
-pub use tools::{build_mcp_resources, build_mcp_tools, handle_tool_call};
+pub use tools::{
+    CacheInvalidator, build_mcp_resources, build_mcp_tools, handle_tool_call,
+    handle_tool_call_with_auth,
+};
 pub use types::*;

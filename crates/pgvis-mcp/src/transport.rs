@@ -39,13 +39,221 @@
 //! # }
 //! ```
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use futures::Stream;
+use pgvis_core::config::McpConfig;
+use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpServerConfig, StreamableHttpService,
+    session::{
+        EventStore, RestoreOutcome, SessionId, SessionManager,
+        local::{LocalSessionManager, LocalSessionManagerError},
+    },
 };
+use rmcp::transport::common::server_side_http::ServerSseMessage;
+use tokio_util::sync::CancellationToken;
 
 use crate::McpServer;
+
+/// Default maximum HTTP request body size for MCP JSON-RPC payloads (2 MiB).
+const MCP_MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Error returned by [`BoundedSessionManager`].
+#[derive(Debug)]
+pub enum BoundedSessionManagerError {
+    /// Underlying `LocalSessionManager` error.
+    Inner(LocalSessionManagerError),
+    /// Active session cap (`McpConfig::max_sessions`) reached.
+    MaxSessionsReached(usize),
+}
+
+impl std::fmt::Display for BoundedSessionManagerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner(e) => write!(f, "{e}"),
+            Self::MaxSessionsReached(cap) => {
+                write!(f, "maximum active MCP sessions ({cap}) exceeded")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundedSessionManagerError {}
+
+impl From<LocalSessionManagerError> for BoundedSessionManagerError {
+    fn from(e: LocalSessionManagerError) -> Self {
+        Self::Inner(e)
+    }
+}
+
+/// Session manager wrapping [`LocalSessionManager`] with an active session cap
+/// and idle-session eviction so unclosed/abandoned Streamable HTTP sessions
+/// cannot exhaust server memory or file descriptors.
+pub struct BoundedSessionManager {
+    inner: LocalSessionManager,
+    max_sessions: usize,
+    idle_timeout: Option<Duration>,
+    last_activity: std::sync::Mutex<HashMap<SessionId, Instant>>,
+}
+
+impl BoundedSessionManager {
+    /// Create a bounded session manager with `max_sessions` (`0` = unlimited)
+    /// and `idle_timeout_secs` (`0` = no idle sweep).
+    pub fn new(max_sessions: usize, idle_timeout_secs: u64) -> Self {
+        let mut inner = LocalSessionManager::default();
+        let idle_timeout = (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
+        inner.session_config.keep_alive = idle_timeout;
+        Self {
+            inner,
+            max_sessions,
+            idle_timeout,
+            last_activity: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn touch(&self, id: &SessionId) {
+        let mut map = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(id.clone(), Instant::now());
+    }
+
+    /// Evict sessions that have exceeded `idle_timeout`, closing their workers
+    /// and freeing entries in `LocalSessionManager.sessions`.
+    async fn sweep_idle(&self) {
+        let Some(timeout) = self.idle_timeout else {
+            return;
+        };
+        let now = Instant::now();
+        let expired: Vec<SessionId> = {
+            let mut map = self
+                .last_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut stale = Vec::new();
+            map.retain(|id, last| {
+                if now.duration_since(*last) >= timeout {
+                    stale.push(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            stale
+        };
+        for id in expired {
+            let _ = self.inner.close_session(&id).await;
+        }
+    }
+}
+
+impl SessionManager for BoundedSessionManager {
+    type Error = BoundedSessionManagerError;
+    type Transport = <LocalSessionManager as SessionManager>::Transport;
+
+    async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
+        self.sweep_idle().await;
+        if self.max_sessions > 0 {
+            let active = self.inner.sessions.read().await.len();
+            if active >= self.max_sessions {
+                return Err(BoundedSessionManagerError::MaxSessionsReached(
+                    self.max_sessions,
+                ));
+            }
+        }
+        let (id, transport) = self.inner.create_session().await?;
+        self.touch(&id);
+        Ok((id, transport))
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<ServerJsonRpcMessage, Self::Error> {
+        self.touch(id);
+        Ok(self.inner.initialize_session(id, message).await?)
+    }
+
+    async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+        let present = self.inner.has_session(id).await?;
+        if present {
+            self.touch(id);
+        }
+        Ok(present)
+    }
+
+    async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        Ok(self.inner.close_session(id).await?)
+    }
+
+    async fn create_stream(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        self.touch(id);
+        Ok(self.inner.create_stream(id, message).await?)
+    }
+
+    async fn accept_message(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<(), Self::Error> {
+        self.touch(id);
+        Ok(self.inner.accept_message(id, message).await?)
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &SessionId,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        self.touch(id);
+        Ok(self.inner.create_standalone_stream(id).await?)
+    }
+
+    async fn resume(
+        &self,
+        id: &SessionId,
+        last_event_id: String,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        self.touch(id);
+        Ok(self.inner.resume(id, last_event_id).await?)
+    }
+
+    async fn restore_session(
+        &self,
+        id: SessionId,
+    ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
+        self.sweep_idle().await;
+        if self.max_sessions > 0 {
+            let active = self.inner.sessions.read().await.len();
+            if active >= self.max_sessions {
+                return Err(BoundedSessionManagerError::MaxSessionsReached(
+                    self.max_sessions,
+                ));
+            }
+        }
+        let outcome = self.inner.restore_session(id.clone()).await?;
+        if !matches!(outcome, RestoreOutcome::NotSupported) {
+            self.touch(&id);
+        }
+        Ok(outcome)
+    }
+
+    fn event_store(&self) -> Option<Arc<dyn EventStore>> {
+        self.inner.event_store()
+    }
+}
 
 /// Start the MCP server over stdio (stdin/stdout).
 ///
@@ -156,11 +364,56 @@ async fn shutdown_signal() -> &'static str {
 /// // Use with hyper/axum at a specific path
 /// # }
 /// ```
+/// Create a tower `Service` that serves MCP over the Streamable HTTP transport
+/// using default [`McpConfig`] hardening (loopback-only `Host`, strict `Origin`
+/// validation rejecting unexpected browser origins, bounded sessions, and a
+/// 2 MiB request body cap).
 pub fn streamable_http_service(
     server: McpServer,
-) -> StreamableHttpService<McpServer, LocalSessionManager> {
-    let config = StreamableHttpServerConfig::default();
-    let session_manager = Arc::new(LocalSessionManager::default());
+) -> StreamableHttpService<McpServer, BoundedSessionManager> {
+    let mcp_cfg = server.config.mcp.clone();
+    streamable_http_service_with_config(server, &mcp_cfg, CancellationToken::new())
+}
 
-    StreamableHttpService::new(move || Ok(server.clone()), session_manager, config)
+/// Create a hardened Streamable HTTP MCP service with explicit [`McpConfig`]
+/// and a shared graceful-shutdown [`CancellationToken`].
+pub fn streamable_http_service_with_config(
+    server: McpServer,
+    mcp_config: &McpConfig,
+    shutdown: CancellationToken,
+) -> StreamableHttpService<McpServer, BoundedSessionManager> {
+    let mut http_config = StreamableHttpServerConfig::default().enforce_origin_validation();
+    http_config.cancellation_token = shutdown;
+    http_config.max_request_body_bytes = MCP_MAX_REQUEST_BODY_BYTES;
+    if !mcp_config.allowed_hosts.is_empty() {
+        http_config.allowed_hosts = mcp_config.allowed_hosts.clone();
+    }
+    if !mcp_config.allowed_origins.is_empty() {
+        http_config.allowed_origins = mcp_config.allowed_origins.clone();
+    }
+
+    let session_manager = Arc::new(BoundedSessionManager::new(
+        mcp_config.max_sessions,
+        mcp_config.session_idle_timeout_secs,
+    ));
+
+    StreamableHttpService::new(move || Ok(server.clone()), session_manager, http_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_session_manager_enforces_max_sessions() {
+        let mgr = BoundedSessionManager::new(2, 60);
+        let (id1, _t1) = mgr.create_session().await.unwrap();
+        let (id2, _t2) = mgr.create_session().await.unwrap();
+        let err = mgr.create_session().await.err().expect("3rd session must be rejected");
+        assert!(matches!(err, BoundedSessionManagerError::MaxSessionsReached(2)));
+
+        mgr.close_session(&id1).await.unwrap();
+        let (_id3, _t3) = mgr.create_session().await.unwrap();
+        mgr.close_session(&id2).await.unwrap();
+    }
 }

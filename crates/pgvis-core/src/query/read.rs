@@ -205,7 +205,7 @@ fn render_embed(
         _ => None,
     };
     let join_condition =
-        render_join_condition(&embed.join, parent_alias, &child_alias, jt_alias.as_deref(), ctx);
+        render_join_condition(&embed.join, parent_alias, &child_alias, jt_alias.as_deref(), ctx)?;
 
     // Build inner query with child's own filters
     let child_where = fragment::render_where_clause(
@@ -335,7 +335,8 @@ fn render_embed_exists(
     };
 
     let join_condition =
-        render_join_condition(&embed.join, parent_alias, &child_alias, jt_alias.as_deref(), ctx);
+        render_join_condition(&embed.join, parent_alias, &child_alias, jt_alias.as_deref(), ctx)
+            .ok()?;
 
     let mut inner = format!(
         "SELECT 1 FROM {child_table_ref} AS {}",
@@ -447,7 +448,7 @@ fn render_join_condition(
     child_alias: &str,
     junction_alias: Option<&str>,
     ctx: &RenderContext<'_>,
-) -> String {
+) -> Result<String, Error> {
     match join {
         ResolvedJoin::Direct {
             source_columns,
@@ -467,7 +468,7 @@ fn render_join_condition(
                     )
                 })
                 .collect();
-            conditions.join(" AND ")
+            Ok(conditions.join(" AND "))
         }
         ResolvedJoin::Junction {
             source_columns,
@@ -490,17 +491,11 @@ fn render_join_condition(
                     )
                 })
                 .collect();
-            conditions.join(" AND ")
+            Ok(conditions.join(" AND "))
         }
-        ResolvedJoin::Computed {
-            function_name,
-            function_schema,
-            ..
-        } => {
-            // Computed relationships use function call
-            let fn_ref = ctx.qualified_table(function_schema, function_name);
-            format!("TRUE /* computed via {fn_ref} */")
-        }
+        ResolvedJoin::Computed { .. } => Err(Error::Unsupported(
+            "computed relationships are not supported yet".to_string(),
+        )),
     }
 }
 

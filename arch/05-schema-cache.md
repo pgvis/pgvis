@@ -77,9 +77,12 @@ Module [pgvis-postgres/src/introspect](../crates/pgvis-postgres/src/introspect/m
 Entry point `load_schema_cache(client, cfg)`.
 
 It runs all catalog queries inside a transaction with `SET LOCAL search_path =
-''` so every name resolves fully-qualified (and `SET LOCAL` actually takes
-effect on a pooled connection). The transaction is always ended
-(COMMIT on success, ROLLBACK on error), reverting the `search_path`.
+''` and `SET LOCAL statement_timeout = '30000ms'` using unnamed `query_typed`
+statements (PgBouncer transaction-pooling safe). The transaction is always ended
+(COMMIT on success, ROLLBACK on error), reverting the `search_path`. Foreign-key
+introspection restricts **both** endpoints to exposed schemas so unexposed
+schema/table names are never leaked, and `event_trigger`/`internal` routines are
+excluded.
 
 Query modules:
 
@@ -89,7 +92,7 @@ Query modules:
 | [relationships.rs](../crates/pgvis-postgres/src/introspect/relationships.rs) | foreign keys |
 | [routines.rs](../crates/pgvis-postgres/src/introspect/routines.rs) | functions, parameters, volatility |
 | [representations.rs](../crates/pgvis-postgres/src/introspect/representations.rs) | data representation casts |
-| [post_process.rs](../crates/pgvis-postgres/src/introspect/post_process.rs) | derived metadata (below) |
+| [cache_post_process.rs](../crates/pgvis-core/src/cache_post_process.rs) | derived metadata (below) |
 
 ### Post-processing
 

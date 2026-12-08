@@ -242,15 +242,16 @@ fn render_mutation_where(
 // RETURNING clause
 // ---------------------------------------------------------------------------
 
-/// Append `RETURNING *` or `RETURNING col1, col2` if the dialect supports it.
-fn append_returning(sql: &mut String, _plan: &MutatePlan, ctx: &RenderContext<'_>) {
+/// Append `RETURNING ...` honouring the planned `select=` projection so
+/// unrequested columns are not returned and column-restricted SELECT grants work.
+fn append_returning(sql: &mut String, plan: &MutatePlan, ctx: &RenderContext<'_>) {
     if !ctx.dialect.supports_returning {
         return;
     }
 
-    // Check if we need a RETURNING clause (based on preferences)
-    // For now, always add RETURNING * — the CTE wrapper handles column selection
-    sql.push_str(" RETURNING *");
+    let returning = fragment::render_select_list(&plan.returning, None, ctx);
+    sql.push_str(" RETURNING ");
+    sql.push_str(&returning);
 }
 
 // ---------------------------------------------------------------------------

@@ -13,10 +13,53 @@
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use pgvis_core::backend::QueryResult;
 use pgvis_core::plan::types::RequestMethod;
 use pgvis_core::preferences::{PreferReturn, Preferences};
 use serde_json::Value;
+
+/// Characters percent-encoded in `Location` header query components (RFC 3986
+/// unreserved characters `ALPHA / DIGIT / "-" / "." / "_" / "~"` pass through).
+const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'&')
+    .add(b'\'')
+    .add(b'+')
+    .add(b'/')
+    .add(b':')
+    .add(b';')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>')
+    .add(b'?')
+    .add(b'@')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// Headers that SQL functions MUST NOT inject via the `response.headers` GUC
+/// because they control HTTP framing, connection hop-by-hop state, or routing
+/// and can enable HTTP response smuggling behind reverse proxies.
+const FORBIDDEN_GUC_HEADERS: &[&str] = &[
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "host",
+];
 
 /// Mutation-specific context for response formatting.
 ///
@@ -49,7 +92,39 @@ pub fn format_response(
     cursor_column: Option<&str>,
     mutation: Option<&MutationInfo>,
 ) -> Response {
+    format_response_for_caller(
+        result,
+        method,
+        preferences,
+        is_singular,
+        request_offset,
+        cursor_column,
+        mutation,
+        false,
+    )
+}
+
+/// Format a [`QueryResult`] into an HTTP response with caller authentication awareness.
+///
+/// When `authenticated` is `true`, emits `Cache-Control: private, no-store`
+/// unless the database explicitly overrode `cache-control` via `response.headers`.
+/// Always emits `X-Content-Type-Options: nosniff`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_response_for_caller(
+    result: &QueryResult,
+    method: &RequestMethod,
+    preferences: &Preferences,
+    is_singular: bool,
+    request_offset: Option<u64>,
+    cursor_column: Option<&str>,
+    mutation: Option<&MutationInfo>,
+    authenticated: bool,
+) -> Response {
     let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
 
     // Whether the client asked to receive the mutated rows back.
     let return_representation = preferences.return_repr == Some(PreferReturn::Representation);
@@ -110,14 +185,22 @@ pub fn format_response(
         }
     }
 
-    // GUC-override headers: replace Content-Type if overridden, append other
-    // headers so multi-value headers like Set-Cookie are preserved.
+    // GUC-override headers: block hop-by-hop and framing headers (anti-smuggling),
+    // replace Content-Type if overridden, and append other headers so multi-value
+    // headers like Set-Cookie are preserved.
     if let Some(ref guc_headers) = result.response_headers {
         for (name, value) in guc_headers {
             if let (Ok(n), Ok(v)) = (
                 HeaderName::try_from(name.as_str()),
                 HeaderValue::from_str(value),
             ) {
+                if FORBIDDEN_GUC_HEADERS.contains(&n.as_str()) {
+                    tracing::warn!(
+                        header = %n,
+                        "ignoring forbidden framing/hop-by-hop header from response.headers GUC"
+                    );
+                    continue;
+                }
                 if n == http::header::CONTENT_TYPE {
                     headers.insert(n, v);
                 } else {
@@ -125,6 +208,15 @@ pub fn format_response(
                 }
             }
         }
+    }
+
+    // Prevent shared proxies/CDNs from caching authenticated responses unless
+    // the database function explicitly set a Cache-Control header.
+    if authenticated && !headers.contains_key(http::header::CACHE_CONTROL) {
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
     }
 
     // Preference-Applied
@@ -243,7 +335,9 @@ fn build_location_header(body: &Value, mutation: &MutationInfo) -> Option<String
             Value::Bool(b) => b.to_string(),
             _ => return None,
         };
-        parts.push(format!("{pk}=eq.{rendered}"));
+        let encoded_pk = utf8_percent_encode(pk, QUERY_ENCODE_SET);
+        let encoded_val = utf8_percent_encode(&rendered, QUERY_ENCODE_SET);
+        parts.push(format!("{encoded_pk}=eq.{encoded_val}"));
     }
 
     Some(format!("{table_path}?{}", parts.join("&")))
@@ -271,17 +365,32 @@ fn build_content_range(result: &QueryResult, request_offset: Option<u64>) -> Str
 
 /// Format an error into an HTTP response matching PostgREST's error shape.
 ///
-/// ```json
-/// {
-///   "code": "PGRST200",
-///   "message": "...",
-///   "details": "...",
-///   "hint": "..."
-/// }
-/// ```
+/// Uses safe, non-verbose error redaction by default (strips internal details
+/// on 5xx errors and row-value constraint leaks on 4xx errors). See
+/// [`format_error_with_verbosity`] when `config.verbose_errors` is enabled.
 pub fn format_error(err: &pgvis_core::error::Error) -> Response {
+    format_error_with_verbosity(err, false)
+}
+
+/// Format an error into an HTTP response with configurable verbosity.
+///
+/// Always logs the full server-side error for operators. When `verbose` is
+/// `false` (the production default):
+/// - `5xx` errors (`Introspection`, `Config`, `Internal`, and `5xx` `Execution`)
+///   return a generic message with `details: null, hint: null` so internal SQL,
+///   hostnames, or backend internals are never leaked to untrusted callers.
+/// - `4xx` `Execution` errors keep the SQLSTATE code and top-level message but
+///   redact Postgres `Key (...)` / `Failing row contains (...)` detail strings
+///   that can reveal existing row values to an attacker probing constraints.
+pub fn format_error_with_verbosity(err: &pgvis_core::error::Error, verbose: bool) -> Response {
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+    if status.is_server_error() {
+        tracing::error!(code = %err.code(), error = %err, "request failed with 5xx");
+    } else {
+        tracing::debug!(code = %err.code(), error = %err, "request failed with 4xx");
+    }
 
     let body = match err {
         pgvis_core::error::Error::Execution {
@@ -289,12 +398,29 @@ pub fn format_error(err: &pgvis_core::error::Error) -> Response {
             db_code,
             detail,
             hint,
-        } => serde_json::json!({
-            "code": db_code.as_deref().unwrap_or(err.code().as_str()),
-            "message": message,
-            "details": detail,
-            "hint": hint,
-        }),
+        } => {
+            let code = db_code.as_deref().unwrap_or(err.code().as_str());
+            if !verbose && status.is_server_error() {
+                serde_json::json!({
+                    "code": code,
+                    "message": "Database execution error",
+                    "details": null,
+                    "hint": null,
+                })
+            } else {
+                let safe_detail = if verbose {
+                    detail.as_deref()
+                } else {
+                    detail.as_deref().filter(|d| !is_row_value_leak_detail(d))
+                };
+                serde_json::json!({
+                    "code": code,
+                    "message": message,
+                    "details": safe_detail,
+                    "hint": hint,
+                })
+            }
+        }
         pgvis_core::error::Error::Plan {
             message,
             detail,
@@ -305,6 +431,24 @@ pub fn format_error(err: &pgvis_core::error::Error) -> Response {
             "message": message,
             "details": detail,
             "hint": hint,
+        }),
+        pgvis_core::error::Error::Introspection(_) if !verbose => serde_json::json!({
+            "code": err.code().as_str(),
+            "message": "Database introspection error",
+            "details": null,
+            "hint": null,
+        }),
+        pgvis_core::error::Error::Config(_) if !verbose => serde_json::json!({
+            "code": err.code().as_str(),
+            "message": "Server configuration error",
+            "details": null,
+            "hint": null,
+        }),
+        pgvis_core::error::Error::Internal(_) if !verbose => serde_json::json!({
+            "code": err.code().as_str(),
+            "message": "Internal server error",
+            "details": null,
+            "hint": null,
         }),
         other => serde_json::json!({
             "code": other.code().as_str(),
@@ -319,6 +463,10 @@ pub fn format_error(err: &pgvis_core::error::Error) -> Response {
         "content-type",
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    headers.insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
 
     (
         status,
@@ -326,6 +474,14 @@ pub fn format_error(err: &pgvis_core::error::Error) -> Response {
         serde_json::to_vec(&body).unwrap_or_default(),
     )
         .into_response()
+}
+
+/// True when a Postgres error `DETAIL` line echoes row/key values (e.g.,
+/// `Key (email)=(alice@example.com) already exists.` or
+/// `Failing row contains (1, ...).`).
+fn is_row_value_leak_detail(detail: &str) -> bool {
+    let trimmed = detail.trim_start();
+    trimmed.starts_with("Key (") || trimmed.starts_with("Failing row contains")
 }
 
 // ---------------------------------------------------------------------------
@@ -414,5 +570,60 @@ mod tests {
             .map(|v| v.to_str().unwrap())
             .collect();
         assert_eq!(cookies, vec!["a=1", "b=2"]);
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[test]
+    fn forbidden_guc_headers_are_filtered_and_auth_sets_cache_control() {
+        let result = QueryResult {
+            body: Value::Array(vec![]),
+            total_count: None,
+            page_total: Some(0),
+            response_status: None,
+            response_headers: Some(vec![
+                ("transfer-encoding".into(), "chunked".into()),
+                ("content-length".into(), "9999".into()),
+                ("connection".into(), "close".into()),
+                ("x-safe".into(), "ok".into()),
+            ]),
+            was_insert: None,
+            raw_body: Some(bytes::Bytes::from_static(b"[]")),
+        };
+        let resp = format_response_for_caller(
+            &result,
+            &RequestMethod::Get,
+            &Preferences::default(),
+            false,
+            None,
+            None,
+            None,
+            true,
+        );
+        assert!(resp.headers().get("transfer-encoding").is_none());
+        assert!(resp.headers().get("content-length").is_none());
+        assert!(resp.headers().get("connection").is_none());
+        assert_eq!(resp.headers().get("x-safe").unwrap(), "ok");
+        assert_eq!(
+            resp.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+    }
+
+    #[test]
+    fn location_header_percent_encodes_pk_values() {
+        let m = MutationInfo {
+            was_insert: true,
+            primary_key_columns: vec!["id".into()],
+            table_path: Some("/items".into()),
+        };
+        let loc = build_location_header(
+            &serde_json::json!([{"id": "a&b=c#d/e"}]),
+            &m,
+        )
+        .unwrap();
+        assert_eq!(loc, "/items?id=eq.a%26b%3Dc%23d%2Fe");
     }
 }

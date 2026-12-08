@@ -84,6 +84,4 @@ Create a `.mdx` file in `src/content/docs/guides/`. Guides are auto-generated in
 
 ## Deployment
 
-The website is automatically deployed via GitHub Actions on push to `main` when files in `website/` change. See `.github/workflows/website.yml`.
-
-Currently deployed to Cloudflare Workers. See `wrangler.toml` for domain routing configuration.
+Deployed to Cloudflare Workers / Pages via Wrangler (`npm run build && wrangler deploy`). See `wrangler.toml` for domain routing configuration and `public/_headers` for security headers (CSP, HSTS/nosniff/frame-ancestors).

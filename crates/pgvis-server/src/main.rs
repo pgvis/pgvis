@@ -5,8 +5,9 @@
 
 use clap::Parser;
 use pgvis_core::Config;
+use tokio_util::sync::CancellationToken;
 
-/// Storyvis AI / pgvis — narrate a database over REST, OpenAPI, and MCP.
+/// pgvis — narrate a database over REST, OpenAPI, and MCP.
 #[derive(Parser)]
 #[command(name = "pgvis", version, about)]
 struct Cli {
@@ -43,7 +44,7 @@ enum Cmd {
         schema: Vec<String>,
 
         /// Also serve MCP over Streamable HTTP at /mcp endpoint.
-        #[arg(long, default_value = "false")]
+        #[arg(long, default_value = "false", env = "PGVIS_MCP_HTTP")]
         mcp_http: bool,
 
         /// Read replica DSNs for load balancing (repeated or comma-separated).
@@ -115,21 +116,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    warn_if_cli_dsn_has_credentials();
     let mut config = load_config(cli.config.as_deref())?;
 
-    match cli.cmd.unwrap_or(Cmd::Serve {
-        bind: "127.0.0.1:3000".into(),
-        insecure_no_auth: false,
-        schema: vec![],
-        mcp_http: false,
-        replica_dsn: vec![],
-        cache_enabled: false,
-        cache_ttl: None,
-        cache_max_entries: None,
-        cache_lists: false,
-        pubsub_enabled: false,
-        pubsub_channel_prefix: None,
-    }) {
+    match cli.cmd.unwrap_or_else(default_serve_from_env) {
         Cmd::Serve {
             bind,
             insecure_no_auth,
@@ -192,7 +182,13 @@ async fn main() -> anyhow::Result<()> {
                 "starting pgvis server",
             );
 
-            let mut builder = pgvis_lib::Builder::new(&cli.dsn).config(config);
+            let shutdown = CancellationToken::new();
+            let mut builder = pgvis_lib::Builder::new(&cli.dsn)
+                .config(config)
+                .with_shutdown(shutdown.clone());
+            if insecure_no_auth {
+                builder = builder.insecure_no_auth();
+            }
 
             #[cfg(feature = "mcp")]
             if mcp_http {
@@ -215,11 +211,24 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
 
+            // Server-level DDoS & resilience layers:
+            // - CatchPanicLayer prevents handler panics from tearing down connections
+            // - ConcurrencyLimitLayer caps total concurrent in-flight requests
+            // - DefaultBodyLimit caps non-streaming request bodies at 2 MiB
+            let app = components
+                .router
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+                .layer(tower::limit::ConcurrencyLimitLayer::new(1024))
+                .layer(tower_http::catch_panic::CatchPanicLayer::new());
+
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!("listening on {bind}");
-            // Finish in-flight requests on SIGTERM / Ctrl-C instead of cutting them off.
-            axum::serve(listener, components.router)
-                .with_graceful_shutdown(shutdown_signal())
+            // Cancel SSE/MCP streams and finish in-flight requests on SIGTERM / Ctrl-C.
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    shutdown.cancel();
+                })
                 .await?;
         }
 
@@ -251,24 +260,22 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Cmd::Openapi => {
-            let components = pgvis_lib::Builder::new(&cli.dsn)
+            let (cache, config) = pgvis_lib::Builder::new(&cli.dsn)
                 .config(config)
-                .build_components()
+                .introspect_only()
                 .await?;
 
-            let cache = components.cache.load();
-            let spec = pgvis_lib::pgvis_router::openapi::generate_spec(&cache, &components.config);
+            let spec = pgvis_lib::pgvis_router::openapi::generate_spec(&cache, &config);
             let json = serde_json::to_string_pretty(&spec)?;
             println!("{json}");
         }
 
         Cmd::Inspect => {
-            let components = pgvis_lib::Builder::new(&cli.dsn)
+            let (cache, _config) = pgvis_lib::Builder::new(&cli.dsn)
                 .config(config)
-                .build_components()
+                .introspect_only()
                 .await?;
 
-            let cache = components.cache.load();
             let json = serde_json::to_string_pretty(&*cache)?;
             println!("{json}");
         }
@@ -277,15 +284,131 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Build the default `Cmd::Serve` when the user omits the `serve` subcommand,
+/// honoring all CLI `PGVIS_*` environment variables just as `pgvis serve` does.
+fn default_serve_from_env() -> Cmd {
+    let parse_bool = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    };
+    let parse_list = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    Cmd::Serve {
+        bind: std::env::var("PGVIS_BIND").unwrap_or_else(|_| "127.0.0.1:3000".into()),
+        insecure_no_auth: parse_bool("PGVIS_INSECURE_NO_AUTH"),
+        schema: parse_list("PGVIS_SCHEMAS"),
+        mcp_http: parse_bool("PGVIS_MCP_HTTP"),
+        replica_dsn: parse_list("PGVIS_REPLICA_DSNS"),
+        cache_enabled: parse_bool("PGVIS_CACHE_ENABLED"),
+        cache_ttl: std::env::var("PGVIS_CACHE_TTL")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+        cache_max_entries: std::env::var("PGVIS_CACHE_MAX_ENTRIES")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+        cache_lists: parse_bool("PGVIS_CACHE_LISTS"),
+        pubsub_enabled: parse_bool("PGVIS_PUBSUB_ENABLED"),
+        pubsub_channel_prefix: std::env::var("PGVIS_PUBSUB_CHANNEL_PREFIX").ok(),
+    }
+}
+
+/// Warn when a database DSN containing credentials was supplied via CLI argv
+/// (visible to other local users in `ps` / `/proc/<pid>/cmdline`).
+fn warn_if_cli_dsn_has_credentials() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        let val = if a == "--dsn" || a == "-d" || a == "--replica-dsn" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else if let Some(v) = a
+            .strip_prefix("--dsn=")
+            .or_else(|| a.strip_prefix("--replica-dsn="))
+        {
+            Some(v)
+        } else {
+            None
+        };
+        if let Some(dsn) = val {
+            let has_pw = dsn.to_ascii_lowercase().contains("password=")
+                || dsn
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.split_once('@'))
+                    .is_some_and(|(userinfo, _)| userinfo.contains(':'));
+            if has_pw {
+                tracing::warn!(
+                    "database credentials were passed via CLI arguments (visible in process listings); \
+                     prefer setting PGVIS_DSN / PGVIS_REPLICA_DSNS via environment variables or a secret file"
+                );
+                return;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// CLI-flag and test-harness `PGVIS_*` environment variables that are consumed
+/// outside `Config` deserialization and must not trigger unknown-key errors.
+const CLI_ONLY_ENV_VARS: &[&str] = &[
+    "PGVIS_DSN",
+    "PGVIS_CONFIG",
+    "PGVIS_BIND",
+    "PGVIS_INSECURE_NO_AUTH",
+    "PGVIS_SCHEMAS",
+    "PGVIS_REPLICA_DSNS",
+    "PGVIS_CACHE_ENABLED",
+    "PGVIS_CACHE_TTL",
+    "PGVIS_CACHE_MAX_ENTRIES",
+    "PGVIS_CACHE_LISTS",
+    "PGVIS_PUBSUB_ENABLED",
+    "PGVIS_PUBSUB_CHANNEL_PREFIX",
+    "PGVIS_MCP_HTTP",
+    "PGVIS_TEST_DSN",
+    "PGVIS_DISCOVERY_NETNS",
+];
+
+/// Comma-separated sequence `PGVIS_*` env vars that map to `Vec<String>` fields.
+const COMMA_LIST_ENV_VARS: &[(&str, &str)] = &[
+    ("PGVIS_SCHEMAS", "schemas"),
+    ("PGVIS_EXTRA_SEARCH_PATH", "extra_search_path"),
+    ("PGVIS_ALLOWED_ROLES", "allowed_roles"),
+    ("PGVIS_CORS_ALLOWED_ORIGINS", "cors_allowed_origins"),
+    ("PGVIS_MCP__ALLOWED_HOSTS", "mcp.allowed_hosts"),
+    ("PGVIS_MCP__ALLOWED_ORIGINS", "mcp.allowed_origins"),
+];
+
 /// Load configuration from file and/or environment variables.
 ///
 /// Configuration is layered (later sources override earlier):
 /// 1. Defaults from [`Config::default()`]
 /// 2. TOML config file (if `--config` flag or `PGVIS_CONFIG` env var is set)
 /// 3. Environment variables prefixed with `PGVIS_`
+///
+/// Unknown TOML keys and unknown `PGVIS_*` environment variables are rejected
+/// at startup so a typo (e.g. `PGVIS_JWT_SECRETT` or `PGVIS_PUBSUB_AUTHORIZE_FUNCTION`)
+/// can never silently disable authentication or authorization.
 fn load_config(path: Option<&std::path::Path>) -> anyhow::Result<Config> {
+    load_config_with_env(path, std::env::vars())
+}
+
+fn load_config_with_env<I>(path: Option<&std::path::Path>, env_vars: I) -> anyhow::Result<Config>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
     use figment::Figment;
-    use figment::providers::{Env, Format, Serialized, Toml};
+    use figment::providers::{Format, Serialized, Toml};
 
     let mut figment = Figment::from(Serialized::defaults(Config::default()));
 
@@ -295,29 +418,120 @@ fn load_config(path: Option<&std::path::Path>) -> anyhow::Result<Config> {
         figment = figment.merge(Toml::string(&text));
     }
 
-    // Layer 3: Environment variables.
-    // - Nested keys use `__` as the separator, e.g.
-    //   `PGVIS_CACHE__TTL_SECONDS` → cache.ttl_seconds.
-    // - Flat keys map directly: `PGVIS_JWT_SECRET` → jwt_secret.
-    // Note: without `.split("__")`, a `PGVIS_SCHEMAS` value crashed extraction
-    // because figment tried to coerce the scalar into the `Vec<String>` field.
-    figment = figment.merge(Env::prefixed("PGVIS_").split("__").lowercase(true));
-
-    // Sequence-valued keys (`Vec<String>` fields) come in as comma-separated
-    // scalars from the environment. `PGVIS_SCHEMAS=public,app` → ["public","app"].
-    if let Ok(schemas) = std::env::var("PGVIS_SCHEMAS") {
-        let list: Vec<String> = schemas
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !list.is_empty() {
-            figment = figment.merge(Serialized::default("schemas", list));
+    // Layer 3: Strict `PGVIS_*` environment variables.
+    // Convert non-CLI `PGVIS_*` vars into a nested JSON object (splitting on `__`),
+    // validate every key against `Config` via `serde_ignored`, and merge into figment.
+    let mut env_root = serde_json::Map::new();
+    let mut comma_lists: Vec<(&str, Vec<String>)> = Vec::new();
+    for (k, v) in env_vars {
+        if !k.starts_with("PGVIS_") {
+            continue;
         }
+        if let Some((_, target_path)) = COMMA_LIST_ENV_VARS.iter().find(|(ek, _)| *ek == k) {
+            let list: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                comma_lists.push((target_path, list));
+            }
+            continue;
+        }
+        if CLI_ONLY_ENV_VARS.contains(&k.as_str()) {
+            continue;
+        }
+        let suffix = k.trim_start_matches("PGVIS_").to_ascii_lowercase();
+        let segments: Vec<&str> = suffix.split("__").collect();
+        insert_env_path(&mut env_root, &segments, parse_env_scalar(&v));
+    }
+
+    for (path_key, list) in &comma_lists {
+        let segments: Vec<&str> = path_key.split('.').collect();
+        let json_list = serde_json::Value::Array(
+            list.iter()
+                .map(|s| serde_json::Value::String(s.clone()))
+                .collect(),
+        );
+        insert_env_path(&mut env_root, &segments, json_list);
+    }
+
+    if !env_root.is_empty() {
+        // Validate every env-provided key against `Config` (rejecting unknown keys).
+        let env_value = serde_json::Value::Object(env_root.clone());
+        let mut unknown = Vec::new();
+        let merged_for_check = {
+            let mut base = serde_json::to_value(Config::default())?;
+            merge_json_objects(&mut base, &env_value);
+            base
+        };
+        let _: Config = serde_ignored::deserialize(merged_for_check, |key| {
+            unknown.push(key.to_string());
+        })
+        .map_err(|e| anyhow::anyhow!("parsing PGVIS_* environment variables: {e}"))?;
+        if !unknown.is_empty() {
+            anyhow::bail!(
+                "unknown PGVIS_* environment variable(s): {} (note: nested keys use `__`, e.g. PGVIS_PUBSUB__AUTHORIZE_FUNCTION)",
+                unknown.join(", ")
+            );
+        }
+
+        figment = figment.merge(Serialized::defaults(env_value));
     }
 
     let config: Config = figment.extract()?;
     Ok(config)
+}
+
+fn parse_env_scalar(raw: &str) -> serde_json::Value {
+    if raw.eq_ignore_ascii_case("true") {
+        return serde_json::Value::Bool(true);
+    }
+    if raw.eq_ignore_ascii_case("false") {
+        return serde_json::Value::Bool(false);
+    }
+    if let Ok(u) = raw.parse::<u64>() {
+        return serde_json::Value::Number(u.into());
+    }
+    if let Ok(i) = raw.parse::<i64>() {
+        return serde_json::Value::Number(i.into());
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+fn insert_env_path(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    segments: &[&str],
+    val: serde_json::Value,
+) {
+    let Some((first, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert((*first).to_string(), val);
+    } else {
+        let entry = map
+            .entry((*first).to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(sub) = entry {
+            insert_env_path(sub, rest, val);
+        }
+    }
+}
+
+fn merge_json_objects(base: &mut serde_json::Value, overlay: &serde_json::Value) {
+    if let (serde_json::Value::Object(b), serde_json::Value::Object(o)) = (base, overlay) {
+        for (k, v) in o {
+            match b.get_mut(k) {
+                Some(existing) if existing.is_object() && v.is_object() => {
+                    merge_json_objects(existing, v);
+                }
+                _ => {
+                    b.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Read a config file, failing on anything pgvis would silently ignore.
@@ -374,7 +588,7 @@ async fn shutdown_signal() {
 /// entire keyword form. Never fall back to printing an unrecognised DSN.
 fn redact_dsn(dsn: &str) -> String {
     if dsn.starts_with("sqlite:") {
-        return dsn.to_string();
+        return dsn.split(['?', '#']).next().unwrap_or("sqlite:").to_string();
     }
     if let Some((scheme @ ("postgres" | "postgresql"), rest)) = dsn.split_once("://") {
         let target = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
@@ -447,5 +661,44 @@ mod tests {
             "<PostgreSQL connection details redacted>"
         );
         assert_eq!(redact_dsn("sqlite:///tmp/x.db"), "sqlite:///tmp/x.db");
+        assert_eq!(
+            redact_dsn("sqlite:///tmp/x.db?key=secret&mode=rwc"),
+            "sqlite:///tmp/x.db"
+        );
+    }
+
+    #[test]
+    fn unknown_env_vars_are_rejected_and_nested_vars_load() {
+        let bad = load_config_with_env(
+            None,
+            vec![("PGVIS_JWT_SECRETT".into(), "oops".into())],
+        );
+        assert!(bad.is_err(), "typo'd PGVIS_* env var must fail");
+
+        let missing_dunder = load_config_with_env(
+            None,
+            vec![("PGVIS_PUBSUB_AUTHORIZE_FUNCTION".into(), "public.auth".into())],
+        );
+        assert!(
+            missing_dunder.is_err(),
+            "missing `__` on nested pubsub env var must fail"
+        );
+
+        let good = load_config_with_env(
+            None,
+            vec![
+                ("PGVIS_DSN".into(), "postgres://localhost/db".into()),
+                ("PGVIS_PUBSUB__AUTHORIZE_FUNCTION".into(), "api.auth_pubsub".into()),
+                ("PGVIS_ALLOWED_ROLES".into(), "app_user, web_anon".into()),
+                ("PGVIS_JWT_REQUIRE_EXP".into(), "true".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            good.pubsub.authorize_function.as_deref(),
+            Some("api.auth_pubsub")
+        );
+        assert_eq!(good.allowed_roles, vec!["app_user", "web_anon"]);
+        assert!(good.jwt_require_exp);
     }
 }

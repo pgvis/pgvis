@@ -1598,6 +1598,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "winnow",
+ "zeroize",
 ]
 
 [[package]]
@@ -1613,6 +1614,7 @@ dependencies = [
  "pgvis-router",
  "pgvis-sqlite",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1622,12 +1624,15 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "axum",
+ "futures",
+ "http",
  "pgvis-core",
  "rmcp",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1661,16 +1666,21 @@ dependencies = [
  "axum",
  "bytes",
  "futures",
+ "hmac",
  "http",
  "indexmap",
  "jsonwebtoken",
  "openapiv3",
+ "percent-encoding",
  "pgvis-core",
  "serde",
  "serde_json",
+ "sha2",
  "svcache",
  "thiserror",
  "tokio",
+ "tokio-util",
+ "tower-http",
  "tracing",
 ]
 
@@ -1691,7 +1701,10 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tokio-util",
  "toml",
+ "tower",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2778,6 +2791,7 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -2794,10 +2808,13 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
 ]
 

@@ -45,13 +45,13 @@ pub(crate) struct Snapshot {
 impl Discovery {
     pub fn new(dsn: &str, config: &ReplicaDiscoveryConfig) -> Result<Self, Error> {
         let invalid = |message: &str| Error::Introspection(message.into());
-        if config.refresh_interval_ms == 0
+        if config.refresh_interval_ms < 50
             || config.stale_after_ms < config.refresh_interval_ms
             || config.max_nodes == 0
             || config.max_nodes > 64
         {
             return Err(invalid(
-                "replica discovery requires positive intervals, stale_after >= refresh_interval and max_nodes in 1..=64",
+                "replica discovery requires refresh_interval >= 50ms, stale_after >= refresh_interval and max_nodes in 1..=64",
             ));
         }
         let mut cfg = deadpool_postgres::Config::new();

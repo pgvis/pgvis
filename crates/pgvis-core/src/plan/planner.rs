@@ -29,6 +29,10 @@ pub struct PlanConfig {
     pub aggregates_enabled: bool,
     /// Server-side max rows cap.
     pub max_rows: Option<u64>,
+    /// Whether `Prefer: count=exact` is permitted.
+    pub count_exact_enabled: bool,
+    /// Whether mutations (including volatile RPCs) are rejected.
+    pub read_only: bool,
 }
 
 impl From<&Config> for PlanConfig {
@@ -36,6 +40,8 @@ impl From<&Config> for PlanConfig {
         Self {
             aggregates_enabled: config.aggregates_enabled,
             max_rows: config.max_rows,
+            count_exact_enabled: config.count_exact_enabled,
+            read_only: config.read_only,
         }
     }
 }
@@ -163,7 +169,7 @@ fn plan_read(
     }
 
     // Determine count strategy from preferences
-    let count = resolve_count_strategy(&request.preferences);
+    let count = resolve_count_strategy(&request.preferences, config.count_exact_enabled);
 
     Ok(ActionPlan::Read(ReadPlan {
         target: QualifiedIdentifier::new(&request.schema, &request.target),
@@ -191,6 +197,13 @@ fn plan_mutate(
     dialect: &Dialect,
     config: &PlanConfig,
 ) -> Result<ActionPlan, Error> {
+    if config.read_only {
+        return Err(Error::Auth {
+            message: "Server is in read-only mode; mutations are not permitted".to_string(),
+            code: ErrorCode::InsufficientPrivilege,
+        });
+    }
+
     let table = resolve::resolve_table(cache, &request.schema, &request.target)?;
     let table_info = resolve::resolve_table_info(table);
 
@@ -206,6 +219,7 @@ fn plan_mutate(
     };
     let (returning, embeds) =
         resolve::resolve_select_items(cache, table, &request.schema, items, dialect, config)?;
+    validate::validate_aggregates(&returning, config)?;
 
     // Resolve filters (for UPDATE/DELETE)
     let filters = resolve::resolve_filters(table, &request.filters, dialect)?;
@@ -220,7 +234,7 @@ fn plan_mutate(
     // Only the client's own limit/offset: `max_rows` caps what a read returns,
     // and must never silently turn a PATCH/DELETE into a limited one.
     let range = resolve::resolve_range(&request.range, None);
-    let count = resolve_count_strategy(&request.preferences);
+    let count = resolve_count_strategy(&request.preferences, config.count_exact_enabled);
     let limited = range.limit.is_some() || range.offset.is_some();
     if limited && request.method == RequestMethod::Post {
         return Err(Error::invalid_filter("limit/offset do not apply to an insert"));
@@ -324,6 +338,24 @@ fn plan_call(
         .unwrap_or_default();
     let routine = resolve_overload(routines, request)?;
 
+    if routine.volatility == crate::cache::Volatility::Volatile {
+        if config.read_only {
+            return Err(Error::Auth {
+                message: "Server is in read-only mode; volatile RPC calls are not permitted"
+                    .to_string(),
+                code: ErrorCode::InsufficientPrivilege,
+            });
+        }
+        if matches!(request.method, RequestMethod::Get | RequestMethod::Head) {
+            return Err(Error::Plan {
+                message: "Cannot call a volatile function with GET or HEAD; use POST".to_string(),
+                detail: None,
+                hint: None,
+                code: crate::error::ErrorCode::MethodNotAllowed,
+            });
+        }
+    }
+
     let function_info = ResolvedFunctionInfo {
         volatility: routine.volatility,
         return_type: routine.return_type.clone(),
@@ -360,6 +392,7 @@ fn plan_call(
                 dialect,
                 config,
             )?;
+            validate::validate_aggregates(&selects, config)?;
             selects
         }
         _ => vec![ResolvedSelect::Star],
@@ -407,11 +440,12 @@ fn plan_call(
 // ---------------------------------------------------------------------------
 
 /// Determine the count strategy from preferences.
-fn resolve_count_strategy(prefs: &Preferences) -> Option<CountStrategy> {
-    prefs.count.map(|c| match c {
-        PreferCount::Exact => CountStrategy::Exact,
-        PreferCount::Planned => CountStrategy::Planned,
-        PreferCount::Estimated => CountStrategy::Estimated,
+fn resolve_count_strategy(prefs: &Preferences, count_exact_enabled: bool) -> Option<CountStrategy> {
+    prefs.count.and_then(|c| match c {
+        PreferCount::Exact if count_exact_enabled => Some(CountStrategy::Exact),
+        PreferCount::Exact => None,
+        PreferCount::Planned => Some(CountStrategy::Planned),
+        PreferCount::Estimated => Some(CountStrategy::Estimated),
     })
 }
 
@@ -444,6 +478,11 @@ fn extract_payload_columns(body: &Option<RequestBody>) -> Vec<String> {
 /// Postgres accepts at most this many bind parameters in one statement.
 const MAX_BIND_PARAMS: usize = 65_535;
 
+/// Maximum rows allowed in a single bulk INSERT request (prevents unbounded
+/// memory/lock amplification while still supporting large Postgres
+/// `json_populate_recordset` batches).
+const MAX_BULK_ROWS: usize = 50_000;
+
 /// Reject a body a mutation can't faithfully apply, before anything is rendered.
 ///
 /// Without this, unknown keys reached the renderer (multiplied across a bulk
@@ -473,6 +512,12 @@ fn validate_payload(
     }
     let is_bulk = matches!(body, Some(RequestBody::Bulk(_)));
     if method == RequestMethod::Post {
+        if is_bulk && rows.len() > MAX_BULK_ROWS {
+            return Err(Error::invalid_body(format!(
+                "too many rows in one bulk insert ({} > {MAX_BULK_ROWS}); split the request",
+                rows.len()
+            )));
+        }
         if is_bulk && columns.is_empty() {
             return Err(Error::invalid_body("nothing to insert: no rows with columns"));
         }

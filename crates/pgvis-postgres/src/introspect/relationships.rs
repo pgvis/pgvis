@@ -24,12 +24,8 @@ pub async fn query_relationships(
     client: &Client,
     schemas: &[String],
 ) -> Result<Vec<Relationship>, Error> {
-    let stmt = client
-        .prepare_typed(RELATIONSHIPS_SQL, &[Type::TEXT_ARRAY])
-        .await
-        .map_err(|e| Error::Introspection(format!("relationships query prepare failed: {e}")))?;
     let rows = client
-        .query(&stmt, &[&schemas])
+        .query_typed(RELATIONSHIPS_SQL, &[(&schemas, Type::TEXT_ARRAY)])
         .await
         .map_err(|e| Error::Introspection(format!("relationships query failed: {e}")))?;
 

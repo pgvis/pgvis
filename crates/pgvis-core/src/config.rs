@@ -166,7 +166,7 @@ impl Default for RoutingConfig {
 /// | `aggregates_enabled` | `db-aggregates-enabled` |
 /// | `max_rows` | `max-rows` |
 /// | `statement_timeout` | `db-plan-enabled` (partially) |
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     // --- Schema selection ---
     /// Which schemas to expose as API endpoints.
@@ -188,9 +188,12 @@ pub struct Config {
     /// JWT secret for token verification.
     ///
     /// If `None`, JWT verification is disabled (all requests are anonymous).
-    /// Can be a symmetric secret (HS256) or a path to a public key (RS256).
+    /// For `HS256`/`HS384`/`HS512` this is the symmetric secret (raw bytes;
+    /// must be non-empty and at least 32 bytes). For `RS256`/`EdDSA` this is
+    /// the PEM-encoded public key text directly (not a file path).
     ///
     /// PostgREST equivalent: `jwt-secret`.
+    #[serde(default, skip_serializing)]
     pub jwt_secret: Option<String>,
 
     /// JWT signing algorithm. Defaults to `HS256`.
@@ -200,7 +203,7 @@ pub struct Config {
     pub jwt_algo: JwtAlgorithm,
 
     /// Required JWT audience (`aud`). When set, tokens without this audience
-    /// are rejected; when `None`, `aud` is not checked.
+    /// (including tokens omitting `aud`) are rejected; when `None`, `aud` is not checked.
     ///
     /// Set it when the signing key is shared across applications (one IdP
     /// tenant): otherwise a token minted for any of them is accepted here.
@@ -208,6 +211,18 @@ pub struct Config {
     /// PostgREST equivalent: `jwt-aud`.
     #[serde(default)]
     pub jwt_aud: Option<String>,
+
+    /// Required JWT issuer (`iss`). When set, tokens without a matching `iss`
+    /// claim are rejected.
+    #[serde(default)]
+    pub jwt_iss: Option<String>,
+
+    /// Whether JWTs must include an `exp` (expiration) claim.
+    ///
+    /// Defaults to `true` so non-expiring tokens are rejected. Set to `false`
+    /// only when integrating with legacy token issuers that omit `exp`.
+    #[serde(default = "default_jwt_require_exp")]
+    pub jwt_require_exp: bool,
 
     /// The role used for unauthenticated requests.
     ///
@@ -225,6 +240,14 @@ pub struct Config {
     /// PostgREST equivalent: `jwt-role-claim-key`.
     #[serde(default = "default_role_claim_key")]
     pub role_claim_key: String,
+
+    /// Optional allow-list of database roles that a JWT `role` claim may switch to.
+    ///
+    /// When non-empty, any token whose role claim is not in this list is rejected
+    /// with 403 (`PGRST303`). Regardless of this setting, `"none"` (PostgreSQL's
+    /// `RESET ROLE` sentinel) and empty roles are always rejected.
+    #[serde(default)]
+    pub allowed_roles: Vec<String>,
 
     // --- Feature gates ---
     /// Whether aggregate functions (`sum`, `avg`, etc.) are enabled in `select`.
@@ -263,32 +286,56 @@ pub struct Config {
     pub tx_rollback_all: bool,
 
     // --- Query limits ---
-    /// Maximum number of rows returned per request (0 = unlimited).
+    /// Maximum number of rows returned per request (`Some(0)` or `None` = unlimited).
     ///
-    /// Acts as a server-side cap on `limit`. When a client requests more rows
-    /// than this (or no limit), the response is capped at `max_rows`.
+    /// Acts as a server-side cap on `limit` for reads and embedded resources.
+    /// Defaults to `Some(1000)` to prevent accidental full-table dumps / OOM.
     ///
     /// PostgREST equivalent: `max-rows`.
-    #[serde(default)]
+    #[serde(default = "default_max_rows")]
     pub max_rows: Option<u64>,
 
-    /// Default statement timeout in milliseconds (0 = no timeout).
+    /// Whether clients may request `Prefer: count=exact`.
     ///
-    /// Applied to every query unless overridden per-function.
+    /// Exact counts execute an unpaginated count scan across matching rows.
+    /// Defaults to `true` for PostgREST compatibility; set to `false` on large
+    /// public tables where unindexed `count=exact` could be abused for DoS.
+    #[serde(default = "default_count_exact_enabled")]
+    pub count_exact_enabled: bool,
+
+    /// Default statement timeout in milliseconds (`None` or `Some(0)` omits the
+    /// per-transaction override so the database/role default applies).
+    ///
     /// Defaults to 30000 (30 seconds) to prevent runaway queries.
     #[serde(default = "default_statement_timeout_ms")]
     pub statement_timeout_ms: Option<u64>,
 
-    /// Reject every mutation (POST/PATCH/PUT/DELETE on tables, RPC calls
-    /// returning into mutation paths) at the surface layer.
+    /// Reject every mutation (`POST`/`PATCH`/`PUT`/`DELETE` on tables, volatile
+    /// RPCs, and `POST /pubsub/{channel}`) across both REST and MCP surfaces.
     ///
-    /// The REST router still enforces per-route privileges via the database
-    /// role; this flag is an upstream cut so MCP tool catalogues (and any
-    /// other surfaces that read it) omit write tools entirely when running in
-    /// a read-only deployment (e.g. `pgvis mcp --read-only` for an LLM that
-    /// should only browse).
+    /// MCP tool catalogues omit write and RPC tools entirely when `true`.
     #[serde(default)]
     pub read_only: bool,
+
+    /// Expose the `/pgvis/cache` diagnostic endpoint (pool, reader, and cache
+    /// telemetry). Disabled by default so internal telemetry is not mounted on
+    /// public API listeners unless opted in.
+    #[serde(default)]
+    pub diagnostics_enabled: bool,
+
+    /// Include raw database/internal error details in HTTP and MCP responses.
+    ///
+    /// Disabled by default in production so constraint row values, internal
+    /// hostnames/ports, file paths, and driver errors are logged server-side
+    /// rather than sent to untrusted clients.
+    #[serde(default)]
+    pub verbose_errors: bool,
+
+    /// Optional CORS `Access-Control-Allow-Origin` allow-list for HTTP surfaces.
+    ///
+    /// Empty by default (no cross-origin headers added).
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 
     // --- Connection pool ---
     /// Connection pool settings for Postgres.
@@ -354,6 +401,52 @@ pub struct Config {
     /// form a shared message bus automatically.
     #[serde(default)]
     pub pubsub: crate::pubsub::PubSubConfig,
+
+    // --- MCP HTTP transport ---
+    /// Security and session settings for the MCP Streamable HTTP endpoint (`/mcp`).
+    #[serde(default)]
+    pub mcp: McpConfig,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("schemas", &self.schemas)
+            .field("extra_search_path", &self.extra_search_path)
+            .field(
+                "jwt_secret",
+                &self.jwt_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("jwt_algo", &self.jwt_algo)
+            .field("jwt_aud", &self.jwt_aud)
+            .field("jwt_iss", &self.jwt_iss)
+            .field("jwt_require_exp", &self.jwt_require_exp)
+            .field("anon_role", &self.anon_role)
+            .field("role_claim_key", &self.role_claim_key)
+            .field("allowed_roles", &self.allowed_roles)
+            .field("aggregates_enabled", &self.aggregates_enabled)
+            .field("plan_enabled", &self.plan_enabled)
+            .field("tx_allow_override", &self.tx_allow_override)
+            .field("tx_rollback_all", &self.tx_rollback_all)
+            .field("max_rows", &self.max_rows)
+            .field("count_exact_enabled", &self.count_exact_enabled)
+            .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field("read_only", &self.read_only)
+            .field("diagnostics_enabled", &self.diagnostics_enabled)
+            .field("verbose_errors", &self.verbose_errors)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("pool", &self.pool)
+            .field("pre_request", &self.pre_request)
+            .field("openapi_title", &self.openapi_title)
+            .field("openapi_server_url", &self.openapi_server_url)
+            .field("openapi_mode", &self.openapi_mode)
+            .field("routing", &self.routing)
+            .field("replica", &self.replica)
+            .field("cache", &self.cache)
+            .field("pubsub", &self.pubsub)
+            .field("mcp", &self.mcp)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -364,15 +457,22 @@ impl Default for Config {
             jwt_secret: None,
             jwt_algo: default_jwt_algo(),
             jwt_aud: None,
+            jwt_iss: None,
+            jwt_require_exp: default_jwt_require_exp(),
             anon_role: None,
             role_claim_key: default_role_claim_key(),
+            allowed_roles: Vec::new(),
             aggregates_enabled: false,
             plan_enabled: false,
             tx_allow_override: false,
             tx_rollback_all: false,
-            max_rows: None,
+            max_rows: default_max_rows(),
+            count_exact_enabled: default_count_exact_enabled(),
             statement_timeout_ms: default_statement_timeout_ms(),
             read_only: false,
+            diagnostics_enabled: false,
+            verbose_errors: false,
+            cors_allowed_origins: Vec::new(),
             pool: PoolConfig::default(),
             pre_request: None,
             openapi_title: None,
@@ -382,6 +482,38 @@ impl Default for Config {
             replica: ReplicaConfig::default(),
             cache: CacheConfig::default(),
             pubsub: crate::pubsub::PubSubConfig::default(),
+            mcp: McpConfig::default(),
+        }
+    }
+}
+
+/// Security and session limits for MCP Streamable HTTP (`/mcp`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Allowed `Host` header values for `/mcp` (DNS-rebinding protection).
+    /// Defaults to loopback (`localhost`, `127.0.0.1`, `[::1]`).
+    pub allowed_hosts: Vec<String>,
+    /// Allowed browser `Origin` headers for `/mcp`. Empty rejects cross-origin
+    /// requests carrying an `Origin` header (strict Origin validation).
+    pub allowed_origins: Vec<String>,
+    /// Maximum concurrent MCP HTTP sessions (bounds memory/task usage).
+    pub max_sessions: usize,
+    /// Idle timeout in seconds for MCP HTTP sessions.
+    pub session_idle_timeout_secs: u64,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "[::1]".to_string(),
+            ],
+            allowed_origins: Vec::new(),
+            max_sessions: 256,
+            session_idle_timeout_secs: 120,
         }
     }
 }
@@ -453,7 +585,7 @@ pub enum OpenApiMode {
 /// health_check_interval_ms = 5000
 /// primary_reads = true
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ReplicaConfig {
     /// DSNs of read replicas.
     ///
@@ -461,7 +593,7 @@ pub struct ReplicaConfig {
     /// connection pool with the same `pool_size` / `pool_timeout_ms` as the primary.
     ///
     /// Environment variable: `PGVIS_REPLICA_DSNS` (comma-separated).
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub replica_dsns: Vec<String>,
 
     /// Opt-in discovery of direct physical streaming standbys. Static DSNs remain supported.
@@ -497,6 +629,21 @@ pub struct ReplicaConfig {
     /// Default: `true`.
     #[serde(default = "default_primary_reads")]
     pub primary_reads: bool,
+}
+
+impl std::fmt::Debug for ReplicaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaConfig")
+            .field(
+                "replica_dsns",
+                &self.replica_dsns.iter().map(|_| "<redacted>").collect::<Vec<_>>(),
+            )
+            .field("discovery", &self.discovery)
+            .field("max_replication_lag_bytes", &self.max_replication_lag_bytes)
+            .field("health_check_interval_ms", &self.health_check_interval_ms)
+            .field("primary_reads", &self.primary_reads)
+            .finish()
+    }
 }
 
 impl Default for ReplicaConfig {
@@ -753,6 +900,18 @@ fn default_jwt_algo() -> JwtAlgorithm {
     JwtAlgorithm::HS256
 }
 
+fn default_jwt_require_exp() -> bool {
+    true
+}
+
+fn default_max_rows() -> Option<u64> {
+    Some(1_000)
+}
+
+fn default_count_exact_enabled() -> bool {
+    true
+}
+
 fn default_role_claim_key() -> String {
     "role".to_string()
 }
@@ -825,6 +984,14 @@ fn default_cache_max_entries() -> u64 {
     10_000
 }
 
+fn default_cache_max_entry_bytes() -> usize {
+    262_144 // 256 KiB
+}
+
+fn default_cache_max_total_bytes() -> usize {
+    67_108_864 // 64 MiB
+}
+
 // ---------------------------------------------------------------------------
 // Data Cache Configuration
 // ---------------------------------------------------------------------------
@@ -890,6 +1057,20 @@ pub struct CacheConfig {
     /// Default: false (PK-only caching).
     #[serde(default)]
     pub cache_lists: bool,
+
+    /// Maximum serialized body size in bytes for a single cached entry.
+    /// Larger responses are served normally but not stored in memory.
+    ///
+    /// Default: 262144 (256 KiB).
+    #[serde(default = "default_cache_max_entry_bytes")]
+    pub max_entry_bytes: usize,
+
+    /// Approximate total byte budget across all cached response bodies.
+    /// Once reached, new stores are skipped until entries expire or evict.
+    ///
+    /// Default: 67108864 (64 MiB).
+    #[serde(default = "default_cache_max_total_bytes")]
+    pub max_total_bytes: usize,
 }
 
 impl Default for CacheConfig {
@@ -899,6 +1080,53 @@ impl Default for CacheConfig {
             ttl_seconds: default_cache_ttl_seconds(),
             max_entries: default_cache_max_entries(),
             cache_lists: false,
+            max_entry_bytes: default_cache_max_entry_bytes(),
+            max_total_bytes: default_cache_max_total_bytes(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_debug_and_serialize_redact_secrets() {
+        let mut cfg = Config::default();
+        cfg.jwt_secret = Some("super-secret-jwt-key-value-32-bytes".into());
+        cfg.replica.replica_dsns = vec!["postgres://user:hunter2@replica/db".into()];
+
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("super-secret"), "jwt_secret leaked in Debug: {debug}");
+        assert!(!debug.contains("hunter2"), "replica DSN leaked in Debug: {debug}");
+        assert!(debug.contains("<redacted>"));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("super-secret"), "jwt_secret leaked in Serialize");
+        assert!(!json.contains("hunter2"), "replica DSN leaked in Serialize");
+    }
+
+    #[test]
+    fn schema_cache_serializes_non_empty_maps_for_inspect() {
+        let mut cache = crate::cache::SchemaCache::default();
+        let ident = crate::cache::QualifiedIdentifier::new("public", "users");
+        cache.tables.insert(
+            ident.clone(),
+            crate::cache::Table {
+                ident,
+                description: None,
+                is_view: false,
+                replica_readable: true,
+                insertable: true,
+                updatable: true,
+                deletable: true,
+                pk_cols: vec![],
+                unique_constraints: vec![],
+                columns: Default::default(),
+            },
+        );
+        let json = serde_json::to_string_pretty(&cache)
+            .expect("pgvis inspect JSON serialization must succeed on non-empty SchemaCache");
+        assert!(json.contains("\"public.users\""));
     }
 }

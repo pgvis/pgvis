@@ -37,14 +37,13 @@ pub async fn query_routines(
     // For now, pass empty array for hoisted settings (will be configurable later)
     let hoisted_settings: Vec<String> = Vec::new();
 
-    // Use prepare_typed to explicitly tell Postgres params are TEXT[].
-    // Without this, Postgres infers regnamespace[] from the cast in the SQL.
-    let stmt = client
-        .prepare_typed(ROUTINES_SQL, &[Type::TEXT_ARRAY, Type::TEXT_ARRAY])
-        .await
-        .map_err(|e| Error::Introspection(format!("routines query prepare failed: {e}")))?;
+    // Use unnamed query_typed so introspection works behind PgBouncer
+    // transaction pooling without creating named prepared statements.
     let rows = client
-        .query(&stmt, &[&schemas, &hoisted_settings])
+        .query_typed(
+            ROUTINES_SQL,
+            &[(&schemas, Type::TEXT_ARRAY), (&hoisted_settings, Type::TEXT_ARRAY)],
+        )
         .await
         .map_err(|e| Error::Introspection(format!("routines query failed: {e}")))?;
 

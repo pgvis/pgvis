@@ -83,6 +83,8 @@ pub enum ErrorCode {
     SpreadOnToMany,
     /// Aggregate function used when `db-aggregates-enabled = false`.
     AggregatesDisabled,
+    /// HTTP method not allowed for the target resource (e.g. GET on a volatile RPC).
+    MethodNotAllowed,
 
     // --- Auth errors (3xx) ---
     /// No JWT token provided when one is required.
@@ -139,6 +141,7 @@ impl ErrorCode {
             Self::ColumnNotFound => "PGRST204",
             Self::SpreadOnToMany => "PGRST119",
             Self::AggregatesDisabled => "PGRST123",
+            Self::MethodNotAllowed => "PGRST101",
             // PGRST301 = JWT invalid/expired; PGRST302 = anonymous access disabled.
             Self::JwtMissing => "PGRST302",
             Self::JwtInvalid => "PGRST301",
@@ -175,6 +178,7 @@ impl ErrorCode {
             Self::NotFound | Self::FunctionNotFound => 404,
             Self::RelationshipNotFound | Self::ColumnNotFound => 400,
             Self::SpreadOnToMany | Self::AggregatesDisabled => 400,
+            Self::MethodNotAllowed => 405,
             Self::JwtMissing | Self::JwtInvalid | Self::JwtExpired => 401,
             Self::InsufficientPrivilege => 403,
             Self::DatabaseError => 500,

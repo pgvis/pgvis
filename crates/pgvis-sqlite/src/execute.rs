@@ -73,19 +73,16 @@ fn column_to_json(value_ref: ValueRef<'_>, declared_type: Option<&str>) -> Value
         }
         ValueRef::Text(bytes) => {
             let s = String::from_utf8_lossy(bytes);
-            // Check if this is a JSON column — parse the text as JSON
+            // Check if this is a JSON column — parse the text as JSON.
             if decl_upper.contains("JSON") {
                 serde_json::from_str(&s).unwrap_or_else(|_| Value::String(s.into_owned()))
-            } else {
+            } else if declared_type.is_none() {
                 // Embedded resources are produced by expression columns wrapping
                 // `COALESCE((SELECT json_group_array(json_object(...))), '[]')`.
                 // SQLite's `sqlite3_column_decltype` returns NULL for expression
-                // columns, so `declared_type` (hence `decl_upper`) is empty and we
-                // never see the "JSON" hint above. To keep embed nesting working,
-                // heuristically parse TEXT that looks like a JSON array/object: if
-                // the trimmed value starts with `[` or `{` AND parses cleanly, use
-                // the parsed value; otherwise keep it as a plain string so genuine
-                // string columns that merely resemble JSON are preserved.
+                // columns, whereas real TEXT columns have `Some("TEXT")`. Only
+                // heuristically parse JSON on expression columns (decltype None)
+                // so user-supplied strings in TEXT columns never morph into JSON.
                 let trimmed = s.trim_start();
                 if trimmed.starts_with('[') || trimmed.starts_with('{') {
                     match serde_json::from_str(&s) {
@@ -95,6 +92,8 @@ fn column_to_json(value_ref: ValueRef<'_>, declared_type: Option<&str>) -> Value
                 } else {
                     Value::String(s.into_owned())
                 }
+            } else {
+                Value::String(s.into_owned())
             }
         }
         ValueRef::Blob(bytes) => {
@@ -149,52 +148,76 @@ pub async fn execute_query(
     sql: &str,
     params: &[Value],
 ) -> Result<QueryResult, Error> {
+    if ctx.pre_request.is_some() {
+        return Err(Error::Unsupported(
+            "pre_request hooks are not supported on SQLite".to_string(),
+        ));
+    }
+
     let sql = sql.to_string();
     let params = params.to_vec();
     let is_mutation = ctx.is_mutation;
     let should_rollback = matches!(ctx.tx_end, Some(TxEnd::Rollback));
+    let timeout_ms = ctx.statement_timeout.filter(|&ms| ms > 0);
     let guards = ctx.clone();
 
     // Outer error: SQLite failure. Inner error: a mutation guard (max-affected,
     // singular) that rolled the transaction back.
     conn.call(move |conn| -> Result<Result<QueryResult, Error>, SqliteInternalError> {
-        // Begin transaction
-        let tx_behavior = if is_mutation {
-            rusqlite::TransactionBehavior::Immediate
-        } else {
-            rusqlite::TransactionBehavior::Deferred
-        };
-        let tx = conn
-            .transaction_with_behavior(tx_behavior)
-            .map_err(|e| SqliteInternalError::from_rusqlite("BEGIN failed", &e))?;
-
-        // Execute and collect results
-        let result = execute_and_collect(&tx, &sql, &params);
-
-        // Mutation guards are checked before committing; dropping the
-        // transaction rolls the writes back.
-        if let Ok(qr) = &result {
-            if let Err(guard) = guards.check_affected(qr.page_total.unwrap_or(0)) {
-                return Ok(Err(guard));
-            }
+        // Install a SQLite progress handler when statement_timeout is set so
+        // runaway queries are interrupted inside sqlite3_step rather than
+        // blocking the worker thread indefinitely.
+        if let Some(ms) = timeout_ms {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let _ = conn.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline));
         }
 
-        // Commit or rollback
-        match &result {
-            Ok(_) if should_rollback => {
-                tx.rollback()
-                    .map_err(|e| SqliteInternalError::from_rusqlite("ROLLBACK failed", &e))?;
+        let outcome = (|| -> Result<Result<QueryResult, Error>, SqliteInternalError> {
+            // Begin transaction
+            let tx_behavior = if is_mutation {
+                rusqlite::TransactionBehavior::Immediate
+            } else {
+                rusqlite::TransactionBehavior::Deferred
+            };
+            let tx = conn
+                .transaction_with_behavior(tx_behavior)
+                .map_err(|e| SqliteInternalError::from_rusqlite("BEGIN failed", &e))?;
+
+            // Execute and collect results
+            let result = execute_and_collect(&tx, &sql, &params);
+
+            // Mutation guards are checked before committing; dropping the
+            // transaction rolls the writes back.
+            if let Ok(qr) = &result {
+                if let Err(guard) = guards.check_affected(qr.page_total.unwrap_or(0)) {
+                    return Ok(Err(guard));
+                }
             }
-            Ok(_) => {
-                tx.commit()
-                    .map_err(|e| SqliteInternalError::from_rusqlite("COMMIT failed", &e))?;
+
+            // Commit or rollback
+            match &result {
+                Ok(_) if should_rollback => {
+                    tx.rollback()
+                        .map_err(|e| SqliteInternalError::from_rusqlite("ROLLBACK failed", &e))?;
+                }
+                Ok(_) => {
+                    tx.commit()
+                        .map_err(|e| SqliteInternalError::from_rusqlite("COMMIT failed", &e))?;
+                }
+                Err(_) => {
+                    // Transaction will auto-rollback on drop
+                }
             }
-            Err(_) => {
-                // Transaction will auto-rollback on drop
-            }
+
+            result.map(Ok)
+        })();
+
+        // Always clear progress handler before returning the connection.
+        if timeout_ms.is_some() {
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
         }
 
-        result.map(Ok)
+        outcome
     })
     .await
     .map_err(|e| {
@@ -202,7 +225,16 @@ pub async fn execute_query(
         // (before stringification), so constraint violations map to the
         // right HTTP status instead of a blanket 500.
         let (message, db_code) = match e {
-            tokio_rusqlite::Error::Error(err) => (err.message, err.db_code),
+            tokio_rusqlite::Error::Error(err) => {
+                // SQLite interrupt (progress_handler timeout) → map to 57014 (504).
+                let is_interrupt = err.message.contains("interrupted");
+                let code = if is_interrupt {
+                    Some("57014".to_string())
+                } else {
+                    err.db_code
+                };
+                (err.message, code)
+            }
             other => (other.to_string(), None),
         };
         Error::Execution {
