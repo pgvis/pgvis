@@ -65,10 +65,10 @@ cacheability and returns `Some(key)` or `None`:
 
 | Query shape | Cached? |
 | ------------- | --------- |
-| PK lookup — every primary-key column filtered with `eq` (non-negated, single value, empty JSON path) | Always (when cache enabled) |
+| PK lookup — every primary-key column filtered with `eq` (non-negated, single value, empty JSON path) | Eligible by default when caching is enabled |
 | List / collection query | Only when `cache_lists = true` |
 | Any query with embeds or against a view | Never |
-| Reads routed to a read replica | Never stored (prevents pinning lagging replica rows) |
+| Replica-eligible reads with a non-primary reader pool | Never stored, including when the primary serves a fallback read |
 | Mutations (`POST`/`PATCH`/`PUT`/`DELETE`), RPC | Never read-cached |
 | Any read while `pre_request` is configured | Never (the hook must see every request) |
 | Read result with a database-supplied status or headers | Never stored (custom status, cookies and cache directives must not disappear on a hit) |
@@ -199,19 +199,12 @@ missed (the mislabeled-volatility edge above), no entry outlives `ttl_seconds`.
 
 ## Observability
 
-`GET /pgvis/cache` returns the current settings, a stats snapshot, and the
-backend's pool occupancy (handler: `handle_cache_info` in
-[routing.rs](../crates/pgvis-router/src/routing.rs)). The endpoint is always
-registered and authenticates like the data API; `stats` is `null` when caching
-is disabled, and `pool` is `null` for a backend without a pool (SQLite).
-
-```json
-{
-  "settings": { "enabled": true, "ttl_seconds": 60, "max_entries": 10000, "cache_lists": false },
-  "stats":    { "hits": 1280, "misses": 240, "invalidations": 12, "entries": 305, "hit_rate": 84.21 },
-  "pool":     { "max_size": 16, "size": 4, "available": 3, "waiting": 0 }
-}
-```
+Set `diagnostics_enabled = true` to mount `GET /pgvis/cache`. The router applies
+normal API authentication. The response includes settings, cache statistics,
+primary and reader pool status, and replica discovery status. When caching is
+disabled, `stats` is `null`. SQLite reports `pool: null` and an empty `readers`
+array. See the [cache walkthrough](../website/src/content/docs/guides/caching.mdx)
+and the [JSON response example](../website/src/content/docs/reference/configuration.mdx#monitoring--health).
 
 `entries` is read live from `SvCache::len()`, so it reflects the actual stored
 set rather than a running counter; it may briefly include entries that are
@@ -228,6 +221,8 @@ whole. The cache is the `[cache]` table / `CacheConfig` struct:
 | `cache.enabled` | `PGVIS_CACHE__ENABLED` | `false` | Master switch. Nothing is allocated when off. |
 | `cache.ttl_seconds` | `PGVIS_CACHE__TTL_SECONDS` | `60` | Entry lifetime before expiry. |
 | `cache.max_entries` | `PGVIS_CACHE__MAX_ENTRIES` | `10000` | Capacity; SIEVE eviction beyond it. |
+| `cache.max_entry_bytes` | `PGVIS_CACHE__MAX_ENTRY_BYTES` | `262144` | Maximum cached response body size. |
+| `cache.max_total_bytes` | `PGVIS_CACHE__MAX_TOTAL_BYTES` | `67108864` | Total byte budget for cached response bodies. |
 | `cache.cache_lists` | `PGVIS_CACHE__CACHE_LISTS` | `false` | Cache list queries, not just PK lookups. |
 
 CLI flags on `pgvis serve` (`--cache-enabled`, `--cache-ttl`,

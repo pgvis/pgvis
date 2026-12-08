@@ -1,0 +1,46 @@
+---
+import { Icon } from "@astrojs/starlight/components";
+
+const sections = {
+  interfaces: [
+    { title: "REST API", icon: "list-format", href: "/guides/rest-api/", detail: "Filter, join, and update rows with HTTP requests." },
+    { title: "MCP tools", icon: "puzzle", href: "/guides/mcp/", detail: "Let agents discover tables and call typed tools." },
+    { title: "OpenAPI", icon: "document", href: "/reference/openapi/", detail: "Export the paths and operations in your schema." },
+  ],
+  features: [
+    { title: "Read replicas & failover", icon: "random", href: "/guides/replicas/", detail: "Route reads to healthy standbys and reconnect after promotion." },
+    { title: "Response caching", icon: "list-format", href: "/guides/caching/", detail: "Cache primary-key reads and measure hits and misses." },
+    { title: "Security & access", icon: "approve-check-circle", href: "/guides/security/", detail: "Apply PostgreSQL roles and row-level policies per caller." },
+    { title: "Pub/Sub", icon: "comment", href: "/guides/pubsub/", detail: "Deliver PostgreSQL notifications to SSE subscribers." },
+    { title: "Rust embedding", icon: "puzzle", href: "/guides/embedding/", detail: "Mount the router or MCP server inside a Rust application." },
+    { title: "Schema reload", icon: "setting", href: "/reference/architecture/#schema-cache", detail: "Refresh routes and tool definitions after a migration." },
+  ],
+} as const;
+interface Props { group: keyof typeof sections; }
+---
+<ul class="features not-content">
+  {sections[Astro.props.group].map(({ title, icon, href, detail }) => (
+    <li><a href={href}>
+      <span class="feature-icon"><Icon name={icon} size="1.2rem" /></span>
+      <strong>{title}</strong>
+      <span class="detail">{detail}</span>
+    </a></li>
+  ))}
+</ul>
+<style>
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(13rem, 28%)), 1fr)); gap: .85rem; list-style: none; padding: 0; margin: 1.3rem 0; }
+  .features li { margin: 0; min-width: 0; }
+  .features a {
+    display: grid; height: 100%; align-content: start; gap: .45rem; padding: 1.1rem;
+    color: var(--sl-color-white, var(--ink)); text-decoration: none; background: var(--sl-color-bg, #fff);
+    border: 1px solid var(--sl-color-gray-5, var(--line)); border-radius: .65rem;
+  }
+  .features .feature-icon {
+    display: grid; place-items: center; width: 2.2rem; height: 2.2rem; margin-bottom: .25rem;
+    color: var(--sl-color-accent-high, var(--accent)); background: var(--sl-color-accent-low, #eeeafa); border-radius: .5rem;
+  }
+  .features strong { font-size: 1.07rem; line-height: 1.35; }
+  .features .detail { color: var(--sl-color-gray-2, var(--muted)); font-size: .95rem; line-height: 1.5; }
+  .features a:hover, .features a:focus-visible { border-color: var(--sl-color-accent-high, var(--accent)); }
+  .features a:hover strong { text-decoration: underline; text-underline-offset: .2em; }
+</style>

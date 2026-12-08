@@ -147,7 +147,7 @@ For non-loopback deployments, configure `[mcp]` in `pgvis.toml` (or `PGVIS_MCP__
 | `jwt_secret` + `anon_role` | Runs as `anon_role` (no claims) | Runs as the JWT's `role` claim + `request.jwt.claims` |
 | No `jwt_secret`, `anon_role` set | Runs as `anon_role` | Token not checked; runs as `anon_role` |
 
-Malformed `Authorization` headers always receive `401` (never falling back to `anon_role`).
+When JWT verification is configured, a malformed `Authorization` header receives `401`. With no verification key configured, HTTP requests use the anonymous identity.
 
 ### Stdio (`pgvis mcp`)
 

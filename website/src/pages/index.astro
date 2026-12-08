@@ -1,5 +1,6 @@
 ---
 import Layout from "../layouts/Landing.astro";
+import FeatureDirectory from "../components/FeatureDirectory.astro";
 import { Code } from "astro:components";
 
 const examples = [
@@ -74,13 +75,8 @@ const examples = [
     </section>
     <section class="feature-band">
       <div class="container section">
-        <p class="kicker">Working with pgvis</p>
-        <h2>From local file to service.</h2>
-        <div class="guide-grid">
-          <article><h3><a href="/installation/">Run the CLI</a></h3><p>Build with Cargo or Nix. Connect to PostgreSQL or start with a local SQLite file.</p></article>
-          <article><h3><a href="/guides/security/">Set access policies</a></h3><p>Use PostgreSQL grants and row-level policies to control what each request role can see.</p></article>
-          <article><h3><a href="/guides/embedding/">Embed in Rust</a></h3><p>Mount an axum router in your application using the same Builder as the standalone server.</p></article>
-        </div>
+        <h2>Explore pgvis features</h2>
+        <FeatureDirectory group="features" />
       </div>
     </section>
   </main>

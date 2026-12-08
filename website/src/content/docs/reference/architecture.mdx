@@ -60,7 +60,7 @@ flowchart TB
 | Parse | The query string is kept as ordered pairs (repeated keys preserved) and parsed into `SelectItem`s, `Filter`s, `LogicTree`s, `OrderTerm`s, a `RangeSpec`, a `CursorSpec` and the JSON `RequestBody` |
 | Plan | Tables, columns and mutation bodies validated; embeds, RPC overloads and the cursor resolved; dialect capabilities checked → `ReadPlan`, `MutatePlan`, `CallPlan` or `InspectPlan` |
 | Render | `$1, $2, …` placeholders — never string interpolation |
-| Data cache | Reads only, when enabled and no `pre_request` hook is set. After execution a read is stored, a mutation bumps its table's generation, a volatile RPC bumps the global generation |
+| Data cache | Eligible REST reads can reuse a cached response. Committed table writes invalidate the target table, and committed volatile RPCs invalidate all entries. See [response caching](/guides/caching/). |
 | Execute | One pipelined flight, mutation guards checked on the row count, then `COMMIT` or `ROLLBACK` — see [The Postgres Executor](#the-postgres-executor) |
 | Format | JSON body (table reads forward Postgres's JSON text as bytes), `Content-Range` (`206` when more rows remain), `Location`, `X-Next-Cursor`, and the `response.status` / `response.headers` overrides |
 
@@ -274,7 +274,7 @@ flowchart TB
     health["<b>Health monitor</b><br/>reachability + lag"] -.->|"stable reader entries"| pick
 ```
 
-`is_mutation` is set for table writes and volatile function calls. Shared plan analysis sets `require_primary` for unverified reads, views, foreign/nonpermanent tables, inheritance parents, RLS, computed relationships and explicit casts/aggregates. Pre-request hooks also stay primary. Reader execution uses READ ONLY, with a transaction-level recovery assertion for lag-checked/discovered standbys. No execution error is replayed. A failed checkout on a reader is retried once on the next eligible reader before falling back to the primary.
+`is_mutation` is set for table writes and volatile function calls. Shared plan analysis sets `require_primary` for unverified reads, views, foreign/nonpermanent tables, inheritance parents, RLS, computed relationships and explicit casts/aggregates. Pre-request hooks also stay primary. Reader execution uses READ ONLY, with a transaction-level recovery assertion for lag-checked/discovered standbys. No execution error is replayed. pgvis tries at most two reader checkouts before falling back to the primary.
 
 A background health monitor runs every `health_check_interval_ms`. It probes over its own one-connection pools with short timeouts — never the request pools, so a saturated but healthy replica is not mistaken for a dead one — and checks every replica concurrently, each under a deadline. A replica is excluded when unreachable or when its replication lag exceeds `max_replication_lag_bytes` (0 disables the lag check). Eligibility belongs to stable pool entries in a brief mutex-protected topology snapshot; `eligible_readers()` exposes the current count.
 

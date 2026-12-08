@@ -207,6 +207,14 @@ cors_allowed_origins = []   # e.g. ["https://app.example.com"]
 max_rows = 1000
 statement_timeout_ms = 30000
 
+# Hooks
+# pre_request = "auth.check_request"  # enable after creating the function
+
+# OpenAPI
+openapi_title = "My API"
+openapi_server_url = "https://api.example.com"
+openapi_mode = "IgnorePrivileges"
+
 # Connection pool
 [pool]
 size = 16
@@ -217,14 +225,6 @@ keepalives = true
 keepalives_idle_secs = 60
 connect_timeout_secs = 10
 recycling_method = "Fast"
-
-# Hooks
-pre_request = "auth.check_request"
-
-# OpenAPI
-openapi_title = "My API"
-openapi_server_url = "https://api.example.com"
-openapi_mode = "IgnorePrivileges"
 
 # Routing
 [routing]
@@ -271,8 +271,8 @@ cache_lists = false
 | `jwt_aud` | `string?` | unset | Required audience. When set, tokens must carry an `aud` claim matching this value (401 otherwise). Set it whenever the signing key is shared across apps. |
 | `jwt_iss` | `string?` | unset | Required issuer. When set, tokens must carry an `iss` claim matching this value (401 otherwise). |
 | `jwt_require_exp` | `bool` | `true` | Require every JWT to include a numeric `exp` claim. Disable only if legacy tokens without `exp` must be accepted. |
-| `anon_role` | `string?` | unset | Database role used for unauthenticated requests (when no `Authorization` header is sent) and for tokens without a role claim. Malformed `Authorization` headers always return 401 rather than falling back to `anon_role`. |
-| `allowed_roles` | `string[]` | `[]` | Optional allowlist of database roles that JWTs (and `anon_role`) may assume. Non-listed roles are rejected with `403 PGRST303`. The PostgreSQL sentinel role `"none"` (case-insensitive) and whitespace/control characters are always rejected. |
+| `anon_role` | `string?` | unset | Database role used for unauthenticated requests (when no `Authorization` header is sent) and for tokens without a role claim. With JWT verification enabled, malformed authorization headers return 401. |
+| `allowed_roles` | `string[]` | `[]` | With JWT verification enabled, limits the roles accepted from tokens and the anonymous fallback. Non-listed roles are rejected with `403 PGRST303`. The PostgreSQL sentinel role `"none"` (case-insensitive) and whitespace/control characters are always rejected. |
 | `role_claim_key` | `string` | `"role"` | The (top-level) JWT claim that names the database role. Its value becomes the transaction's role. |
 
 #### How JWT auth works
@@ -283,7 +283,7 @@ cache_lists = false
 4. All JWT claims are available as one JSON value in `current_setting('request.jwt.claims', true)` in SQL. (The older per-claim `request.jwt.claim.<key>` settings are **not** set — read claims from the JSON, e.g. `current_setting('request.jwt.claims', true)::json->>'sub'`.)
 5. This integrates with PostgreSQL Row-Level Security (RLS)
 
-The role a request runs as is decided before any query planning. Every path either ends at a role or at a `401`; with `jwt_secret` set, none of them falls through to the DSN's own role. "Valid" means the signature verifies, `exp`/`nbf` pass, and `aud` matches when `jwt_aud` is set:
+pgvis resolves the caller before it plans a data request. With JWT verification enabled, an excluded role receives 403 and an unusable verification key returns 500. The diagram shows role selection for a working verifier and permitted roles.
 
 ```mermaid
 flowchart TB
@@ -362,12 +362,14 @@ Each request takes one pooled connection for two round trips, however many claim
 
 ### Read Replicas (Postgres only)
 
+Follow the [replica setup guide](/guides/replicas/) to connect a standby and check its eligibility.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `replica.replica_dsns` | `string[]` | `[]` | DSNs of read replicas. When non-empty, enables lag-aware read routing and load balancing across replicas. |
 | `replica.max_replication_lag_bytes` | `u64` | `10485760` (10 MB) | Maximum acceptable replication lag in bytes. Replicas exceeding this are excluded from the read pool. Set to `0` to disable lag checking. |
 | `replica.health_check_interval_ms` | `u64` | `5000` (5s) | How often the health monitor checks replica lag and connectivity. |
-| `replica.primary_reads` | `bool` | `true` | Whether the primary also serves read queries. When `false`, reads go exclusively to replicas (primary handles only writes). Falls back to primary if all replicas are unhealthy. |
+| `replica.primary_reads` | `bool` | `true` | Include the primary in the reader rotation. When false, eligible reads prefer standbys, with primary fallback on checkout. Primary-only plans still go to the writer. |
 
 #### How replica routing works
 
@@ -461,7 +463,9 @@ export PGVIS_DSN='host=pg-a,pg-b port=5432 user=authenticator dbname=app sslmode
 
 ### Data Cache
 
-An optional in-memory cache for read responses. Off by default — when disabled it allocates nothing and adds no per-request cost.
+Use the [response caching guide](/guides/caching/) to verify a hit against the quick-start database.
+
+pgvis creates the in-memory response cache at startup when `cache.enabled` is true. It defaults to off.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -509,13 +513,13 @@ Invalidation is local to the pgvis process that observes the write. Direct SQL w
 #### Monitoring & Health
 
 - `GET /healthz` is always mounted unauthenticated and returns `200 OK` with `{"status":"ok"}` for load-balancer liveness checks.
-- `GET /pgvis/cache` (fixed path) is **disabled (`404`) by default**. Set `diagnostics_enabled = true` to enable it; it still requires normal API authentication and returns cache settings/stats, primary pool metrics, reader pool statuses (with discovered IPs/ports redacted unless `verbose_errors = true`), and replica discovery status:
+- `GET /pgvis/cache` (fixed path) is **disabled (`404`) by default**. Set `diagnostics_enabled = true` to enable it; it still requires normal API authentication and returns cache settings/stats, primary pool metrics, reader pool statuses (with discovered IPs/ports redacted unless `verbose_errors = true`), and replica discovery status. The [SQLite cache walkthrough](/guides/caching/) produces this snapshot after two reads on a fresh instance.
 
 ```json
 {
   "settings": { "enabled": true, "ttl_seconds": 60, "max_entries": 10000, "max_entry_bytes": 262144, "max_total_bytes": 67108864, "cache_lists": false },
-  "stats":    { "hits": 1280, "misses": 240, "invalidations": 12, "entries": 305, "hit_rate": 84.21 },
-  "pool":     { "max_size": 16, "hard_max_size": 16, "size": 4, "available": 3, "waiting": 0, "metrics": { ... } },
+  "stats":    { "hits": 1, "misses": 1, "invalidations": 0, "entries": 1, "hit_rate": 50.0 },
+  "pool":     null,
   "readers":  [],
   "replica_discovery": null
 }

@@ -1,0 +1,36 @@
+---
+title: Read replicas & failover
+description: Configure a PostgreSQL standby, check its eligibility, and follow the writer after an external promotion.
+---
+
+import ReplicaDiagram from "../../../components/ReplicaDiagram.astro";
+
+Use PostgreSQL read replicas to serve eligible reads from a standby. Writes, volatile RPCs, reads of tables with row-level security, and requests with a pre-request hook go to the primary. Replica reads are eventually consistent.
+
+<ReplicaDiagram />
+
+## Connect a standby
+
+Start with a working writer DSN, a [request role](/guides/security/), and a physical streaming standby. Add this table to your pgvis TOML configuration, substituting your standby hostname, database, and login. Supply the credentials through your deployment.
+
+```toml
+[replica]
+replica_dsns = ["postgres://authenticator@standby.example.com/app?sslmode=require"]
+primary_reads = false
+```
+
+Run `pgvis --config pgvis.toml serve` with `PGVIS_DSN` pointing to the writer. The health monitor checks the standby’s reachability and WAL replay lag. With the default lag limit, a standby must be in recovery and within 10 MiB of the writer to be eligible.
+
+If standby addresses change regularly, configure [physical standby discovery](/reference/configuration/#automatic-physical-standby-discovery-opt-in). The reference lists its TLS, trusted-network, and PostgreSQL monitoring privileges.
+
+## Check the routing decision
+
+On an instance with `diagnostics_enabled = true`, request `GET /pgvis/cache` using your normal API authentication. Inspect `readers` for reader eligibility and pool status. Check that the standby becomes eligible after it catches up. A successful table read alone cannot tell you which database served it, because the primary can handle a read during fallback.
+
+Even with healthy replicas, some queries must stay on the primary. See the [routing rules](/reference/configuration/#how-replica-routing-works) for views, embeds, casts, aggregates, and function volatility.
+
+## Follow a promoted primary
+
+Configure a writer endpoint that follows the current primary, or use a multi-host writer DSN with `target_session_attrs=read-write`. Your PostgreSQL HA system performs the promotion. pgvis can then open a new writer connection to the promoted node.
+
+A failed writer checkout returns HTTP 503. A connection loss during an executing write leaves its outcome uncertain. pgvis never replays the statement. Check the application outcome before retrying. The [failover reference](/reference/configuration/#failover-behaviour) covers writer DSN examples and what happens to existing connections.

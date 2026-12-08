@@ -160,11 +160,11 @@ are both accepted.
 | `count=exact\|planned\|estimated` | `PreferCount` | `CountStrategy` in the plan; CTE `total_count` (estimated needs `supports_estimated_count`) |
 | `resolution=merge-duplicates\|ignore-duplicates` | `PreferResolution` | upsert `ON CONFLICT` (`ResolvedConflict`) |
 | `handling=strict\|lenient` | `PreferHandling` | whether unknown prefs 400 |
-| `timezone=<tz>` | `String` | parsed only; not applied yet |
+| `timezone=<tz>` | `String` | PostgreSQL transaction-local `TimeZone` |
 | `missing=default\|null` | `PreferMissing` | parsed only; not applied yet |
 | `tx=commit\|rollback` | `PreferTx` | `ExecContext.tx_end`, gated by `Config::tx_allow_override` (dropped otherwise) |
 | `max-affected=N` | `u64` | with `handling=strict`: `ExecContext.max_affected`, checked before COMMIT (`PGRST124`, rolled back) |
-| `params=single-object\|multiple-objects` | `PreferParams` | parsed only; not applied yet |
+| `params=multiple-objects` | `PreferParams` | named RPC arguments. Strict handling rejects `single-object`. |
 
 `Preferences` flows unchanged through `ApiRequest` into every `ActionPlan`
 variant ([02-core-pipeline.md](02-core-pipeline.md)); the dialect gates marked

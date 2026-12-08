@@ -211,6 +211,10 @@ pre.mermaid .activation2 {
   :root pre.mermaid svg {
     min-width: 480px;
   }
+
+  :root .cache-flow pre.mermaid svg {
+    min-width: 100%;
+  }
 }
 
 /* Identifiers in tables (env vars, routes, config keys) must not break
@@ -245,3 +249,10 @@ main h1 { letter-spacing: -.045em; line-height: 1.12; }
 .sl-markdown-content td:last-child { min-width: min(17rem, 60vw); }
 .sl-markdown-content tr:nth-child(even) { background: var(--sl-color-bg-sidebar); }
 .sl-markdown-content :is(.expressive-code, starlight-tabs) { min-width: 0; }
+
+:root pre.mermaid {
+  background-image: radial-gradient(var(--sl-color-gray-5) .7px, transparent .7px);
+  background-size: 14px 14px;
+}
+pre.mermaid .node rect { rx: 7px; ry: 7px; }
+pre.mermaid .flowchart-link { stroke-width: 1.7px; }

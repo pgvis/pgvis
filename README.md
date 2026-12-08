@@ -202,7 +202,10 @@ config keys map directly — see the table in that file). Most-used fields:
 > for deployment recommendations.
 
 Replica routing supports static DSNs and opt-in discovery of direct physical
-streaming standbys. See the [configuration reference](website/src/content/docs/reference/configuration.mdx)
+streaming standbys. The [replicas and failover guide](website/src/content/docs/guides/replicas.mdx)
+covers read routing and reconnection after promotion. The
+[response cache guide](website/src/content/docs/guides/caching.mdx) walks through a
+primary-key lookup and shows how to verify a cache hit. See the [configuration reference](website/src/content/docs/reference/configuration.mdx)
 for trusted networks/TLS, metadata privileges, bounded pool retirement and
 consistency limits.
 

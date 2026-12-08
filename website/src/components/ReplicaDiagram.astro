@@ -1,0 +1,36 @@
+<figure class="topology not-content">
+  <svg viewBox="0 0 392 192" role="img" aria-labelledby="routing-title routing-description">
+    <title id="routing-title">PostgreSQL read and write routing</title>
+    <desc id="routing-description">pgvis sends writes to the primary. Eligible reads can use a healthy standby. PostgreSQL streams WAL from the primary to the standby.</desc>
+    <g fill="none" stroke-width="2">
+      <path class="writer" d="M174 63v18H88v25m-5-6 5 6 5-6"/>
+      <path class="reader" d="M218 63v18h86v25m-5-6 5 6 5-6"/>
+      <path class="wal" d="M88 152v20h216v-18m-5 6 5-6 5 6"/>
+    </g>
+    <g text-anchor="middle">
+      <rect class="engine" x="121" y="14" width="150" height="49" rx="9"/>
+      <text x="196" y="45">pgvis router</text>
+      <rect class="store" x="13" y="108" width="150" height="44" rx="8"/>
+      <text x="88" y="136">Primary</text>
+      <rect class="store" x="229" y="108" width="150" height="44" rx="8"/>
+      <text x="304" y="136">Standby</text>
+      <text class="label" x="88" y="73">Writes</text>
+      <text class="label" x="304" y="73">Eligible reads</text>
+      <rect class="legend-bg" x="130" y="160" width="132" height="25" rx="6"/>
+      <text class="label" x="196" y="178">WAL replication</text>
+    </g>
+  </svg>
+  <figcaption>With <code>primary_reads = false</code>, eligible reads prefer standbys. If no reader can be checked out, pgvis tries the primary.</figcaption>
+</figure>
+<style>
+  .topology { margin: 1.4rem 0; border: 1px solid var(--sl-color-gray-5); border-radius: .7rem; background: var(--pgvis-diagram-bg); overflow: hidden; }
+  svg { display: block; width: min(100%, 34rem); height: auto; margin: .4rem auto; }
+  text { font: 600 19px var(--sl-font); fill: var(--pgvis-node-text); }
+  text.label { font-size: 15px; font-weight: 500; }
+  .engine { fill: var(--pgvis-node-fill); stroke: var(--pgvis-node-stroke); }
+  .store { fill: var(--pgvis-store-fill); stroke: var(--pgvis-store-stroke); }
+  .writer, .reader { stroke: var(--pgvis-edge); }
+  .wal { stroke: var(--pgvis-store-stroke); stroke-dasharray: 5 3; }
+  .legend-bg { fill: var(--pgvis-diagram-bg); }
+  figcaption { border-top: 1px solid var(--sl-color-gray-5); padding: .65rem 1rem; color: var(--sl-color-gray-2); font-size: .92rem; }
+</style>

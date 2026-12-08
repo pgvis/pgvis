@@ -3,6 +3,7 @@ title: pgvis documentation
 description: Choose a database, expose its schema, and connect HTTP clients and MCP agents.
 ---
 
+import FeatureDirectory from "../../components/FeatureDirectory.astro";
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. It uses that schema to serve application requests, describe agent tools, and generate an API document. Run it as a CLI or mount its router in a Rust application.
@@ -16,12 +17,7 @@ pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. 
 
 ## Choose an interface
 
-| Interface | What your client does |
-| --- | --- |
-| [REST API](/guides/rest-api/) | Select columns, filter rows, follow foreign keys, and mutate data using PostgREST-style requests. |
-| [Model Context Protocol](/guides/mcp/) | Discover typed tools and schema resources over stdio or Streamable HTTP. |
-| [OpenAPI](/reference/openapi/) | Inspect paths and operations as a generated OpenAPI 3.0 document. |
-| [Rust library](/guides/embedding/) | Build an axum router or call the planner and backend from your application. |
+<FeatureDirectory group="interfaces" />
 
 ## Choose a backend
 
@@ -35,9 +31,6 @@ pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. 
 
 The [architecture reference](/reference/architecture/) traces a request through the shared parser, planner, SQL renderer, and backend.
 
-## Operate a deployment
+## Explore the features
 
-- [Route PostgreSQL reads to replicas](/reference/configuration/#read-replicas-postgres-only) using static standby DSNs or automatic physical standby discovery.
-- [Reconnect after primary failover](/reference/configuration/#failover-behaviour) with a writer endpoint or a multi-host DSN that follows an externally promoted primary.
-- [Cache REST reads by primary key](/reference/configuration/#what-gets-cached) on PostgreSQL or SQLite. See examples for single-column keys, composite keys, and collection reads.
-- [Set access policies](/guides/security/) and [bound query size and duration](/reference/configuration/#query-limits).
+<FeatureDirectory group="features" />

@@ -47,21 +47,30 @@ export default defineConfig({
           label: "Get started",
           items: [
             { label: "Introduction", slug: "introduction" },
-            { label: "Quick start", slug: "quickstart" },
             { label: "Installation", slug: "installation" },
+            { label: "Quick start", slug: "quickstart" },
           ],
         },
         {
-          label: "Use pgvis",
-          items: ["guides/rest-api", "guides/mcp", "reference/openapi", "guides/pubsub", "guides/embedding"],
+          label: "Interfaces",
+          items: ["guides/rest-api", "guides/mcp", "reference/openapi"],
         },
         {
-          label: "Deploy and operate",
-          items: ["guides/security", "reference/configuration", "reference/architecture"],
+          label: "Integrations",
+          items: ["guides/pubsub", "guides/embedding"],
+        },
+        {
+          label: "Operations",
+          items: ["guides/security", "guides/replicas", "guides/caching"],
+        },
+        {
+          label: "Reference",
+          items: ["reference/configuration", "reference/architecture"],
         },
       ],
       customCss: ["./src/styles/custom.css"],
       components: {
+        Pagination: "./src/components/DocPagination.astro",
         Footer: "./src/components/Footer.astro",
         MobileMenuToggle: "./src/components/MobileMenuToggle.astro",
         SiteTitle: "./src/components/SiteTitle.astro",
