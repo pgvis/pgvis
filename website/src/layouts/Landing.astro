@@ -1,7 +1,8 @@
 ---
 export interface Props {
   title: string;
-  description?: string;
+  description: string;
+  ogType?: "website" | "article";
   canonical?: string;
   noindex?: boolean;
   ogImage?: string;
@@ -9,15 +10,15 @@ export interface Props {
 
 const {
   title,
-  description = "pgvis turns any Postgres database into MCP tools, a PostgREST-compatible REST API, and an OpenAPI 3.0 spec — from one I/O-free Rust engine.",
+  description,
+  ogType = "website",
   canonical,
   noindex = false,
   ogImage = "/og-image.png",
 } = Astro.props;
 
-const SITE_URL = "https://pgvis.io";
-const canonicalUrl = canonical ?? new URL(Astro.url.pathname, SITE_URL).toString();
-const absoluteOgImage = new URL(ogImage, SITE_URL).toString();
+const canonicalUrl = canonical ?? new URL(Astro.url.pathname, Astro.site).toString();
+const absoluteOgImage = new URL(ogImage, Astro.site).toString();
 const section = Astro.url.pathname.split("/")[1];
 const navigation = [
   ["Documentation", "/introduction/", "introduction"],
@@ -26,28 +27,6 @@ const navigation = [
 ];
 const cfAnalyticsToken = import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN;
 
-const jsonLd = {
-  "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  name: "pgvis",
-  description,
-  url: SITE_URL,
-  applicationCategory: "DeveloperApplication",
-  operatingSystem: "Linux, macOS, Windows",
-  programmingLanguage: "Rust",
-  license: "https://opensource.org/licenses/Apache-2.0",
-  offers: {
-    "@type": "Offer",
-    price: "0",
-    priceCurrency: "USD",
-  },
-  author: {
-    "@type": "Organization",
-    name: "pgvis",
-    url: "https://github.com/pgvis",
-  },
-  codeRepository: "https://github.com/pgvis/pgvis",
-};
 ---
 
 <html lang="en">
@@ -56,17 +35,13 @@ const jsonLd = {
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <meta
-      name="keywords"
-      content="pgvis, PostgREST alternative, MCP server, Model Context Protocol, Postgres REST API, OpenAPI Postgres, Rust database API, embeddable database API, LLM database tools, AI agents Postgres"
-    />
     <meta name="author" content="pgvis contributors" />
     <meta name="robots" content={noindex ? "noindex, follow" : "index, follow"} />
     <meta name="theme-color" content="#6366f1" />
     {!noindex && <link rel="canonical" href={canonicalUrl} />}
 
     <!-- Open Graph -->
-    <meta property="og:type" content="website" />
+    <meta property="og:type" content={ogType} />
     <meta property="og:site_name" content="pgvis" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
@@ -92,7 +67,6 @@ const jsonLd = {
     />
     <link rel="stylesheet" href="/styles/landing.css" />
     <slot name="head" />
-    <script is:inline type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
     {cfAnalyticsToken && (
       <script
         is:inline
@@ -133,6 +107,7 @@ const jsonLd = {
           <a href="/reference/architecture/">Architecture</a>
           <a href="/brand/">Brand assets</a>
           <a href="https://github.com/pgvis/pgvis/issues">GitHub issues</a>
+          <a href="https://github.com/pgvis/pgvis/fork">Fork pgvis</a>
         </nav>
       </div>
       <div class="container credit">© {new Date().getFullYear()} pgvis contributors · Apache-2.0 OR MIT</div>

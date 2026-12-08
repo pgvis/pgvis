@@ -1,6 +1,6 @@
 ---
 title: Embedding in Rust
-description: Use pgvis as a library in your Rust application.
+description: Embed pgvis in a Rust application with pgvis_lib::Builder. Mount REST and MCP routes in axum and call database operations in process.
 ---
 
 Use `pgvis_lib::Builder` to serve REST from an axum application, attach MCP over HTTP, or create a standalone stdio server. The pgvis CLI uses the same Builder. The PostgreSQL examples below read their DSN and credentials from the environment explicitly. Set `PGVIS_ANON_ROLE` to an existing request role your connection role can assume wherever the example reads it.

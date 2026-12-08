@@ -1,12 +1,12 @@
 ---
 title: pgvis documentation
-description: Choose a database, expose its schema, and connect HTTP clients and MCP agents.
+description: Compare PostgreSQL and SQLite support in pgvis, choose REST or MCP, and find out how replicas, failover, and primary-key caching work.
 ---
 
 import FeatureDirectory from "../../components/FeatureDirectory.astro";
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. It uses that schema to serve application requests, describe agent tools, and generate an API document. Run it as a CLI or mount its router in a Rust application.
+pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. It uses that schema to serve a REST API, expose typed Model Context Protocol (MCP) tools, and generate an OpenAPI 3.0 document. Run it as a CLI or mount its router in a Rust application.
 
 ## Start here
 
@@ -25,6 +25,7 @@ pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. 
 | --- | --- | --- |
 | Tables, views, REST queries, table tools, OpenAPI | Supported | Supported |
 | Schema in the default URL layout | `/api/public/books` or another exposed schema | `/api/main/books` with `--schema main` |
+| REST response cache | Primary-key lookups and optional collection reads | Same cache rules |
 | Stored function calls | REST RPC and MCP function tools | Unavailable |
 | Database roles and row-level security | Applied inside each request transaction | No database role system |
 | Event delivery and read replicas | Opt-in LISTEN/NOTIFY and replica routing | Unavailable |
@@ -34,3 +35,17 @@ The [architecture reference](/reference/architecture/) traces a request through 
 ## Explore the features
 
 <FeatureDirectory group="features" />
+
+## Deployment questions
+
+### Which queries can use a PostgreSQL read replica?
+
+pgvis can send eligible table reads and stable or immutable function calls to a healthy standby. Writes and reads of tables with row-level security use the primary. The [replica routing rules](/reference/configuration/#how-replica-routing-works) cover views, embeds, and pre-request hooks.
+
+### Who promotes the standby if the primary fails?
+
+Your PostgreSQL HA system promotes the standby. pgvis can reconnect through a writer endpoint that follows the primary or a multi-host DSN with `target_session_attrs=read-write`. See [how pgvis follows a promoted primary](/guides/replicas/#follow-a-promoted-primary).
+
+### Can pgvis cache a lookup on a composite primary key?
+
+Yes. With REST response caching enabled, use a direct equality filter on every key column for an eligible table read. Supplying only part of the key makes it a collection read, which requires `cache_lists = true`. The [cache walkthrough](/guides/caching/) shows how to verify a hit.

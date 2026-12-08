@@ -1,6 +1,6 @@
 ---
 title: Architecture
-description: How pgvis is structured internally.
+description: Trace a pgvis request from REST or MCP through the shared planner and SQL renderer to PostgreSQL or SQLite, and see how schema reloads work.
 ---
 
 A request enters through REST or MCP, becomes a plan in the I/O-free core, and runs on the selected backend. OpenAPI reads the schema cache directly. Follow the [request lifecycle](#request-lifecycle) or use the crate map below to find the implementation.

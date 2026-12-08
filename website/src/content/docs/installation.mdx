@@ -1,6 +1,6 @@
 ---
 title: Installation
-description: All the ways to install and run pgvis.
+description: Install the pgvis CLI with Cargo or Nix, check PostgreSQL and SQLite requirements, and choose feature flags for Rust embedding.
 ---
 
 ## Requirements
@@ -23,6 +23,8 @@ pgvis --version
 ```
 
 Cargo installs the executable under `$CARGO_HOME/bin` (usually `~/.cargo/bin`). Add that directory to your PATH if your shell cannot find `pgvis`. To build only in the checkout, use `cargo build --release --bin pgvis` and run `./target/release/pgvis`.
+
+To contribute a change, [fork pgvis on GitHub](https://github.com/pgvis/pgvis/fork) and clone your fork in the first step. The build and install commands are the same.
 
 ### Feature flags
 

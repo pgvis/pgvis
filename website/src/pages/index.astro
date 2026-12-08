@@ -1,5 +1,6 @@
 ---
 import Layout from "../layouts/Landing.astro";
+import StructuredData from "../components/StructuredData.astro";
 import FeatureDirectory from "../components/FeatureDirectory.astro";
 import { Code } from "astro:components";
 
@@ -20,17 +21,26 @@ const examples = [
     href: "/reference/openapi/", link: "OpenAPI reference",
   },
 ];
+const description = "Generate a REST API, Model Context Protocol (MCP) tools, and an OpenAPI document from PostgreSQL or SQLite. Run pgvis as a CLI or embed it in Rust.";
+const home = new URL("/", Astro.site).href;
 ---
 
-<Layout title="pgvis — Database APIs and MCP tools" description="Expose PostgreSQL and SQLite through REST, typed MCP tools, and OpenAPI with an embeddable Rust engine.">
+<Layout title="pgvis — REST APIs and MCP tools for PostgreSQL and SQLite" description={description}>
+  <StructuredData slot="head" data={{
+    "@graph": [
+      { "@type": "WebSite", "@id": home + "#website", url: home, name: "pgvis", about: { "@id": home + "#software" } },
+      { "@type": "SoftwareSourceCode", "@id": home + "#software", name: "pgvis", url: home, description,
+        codeRepository: "https://github.com/pgvis/pgvis", programmingLanguage: "Rust" },
+    ],
+  }} />
   <main id="content">
     <section class="hero-band">
       <div class="container hero-grid">
         <div>
-          <p class="kicker"><span class="rule"></span> Open-source database engine</p>
-          <h1>Your database,<br/><em>three interfaces.</em></h1>
-          <p class="lead">pgvis reads your schema and turns it into a REST API for applications, typed MCP tools for agents, and an OpenAPI document for both.</p>
-          <div class="actions"><a class="btn primary" href="/quickstart/">Start building</a><a class="btn secondary" href="/introduction/">Explore the docs</a></div>
+          <p class="kicker"><span class="rule"></span> Open-source Rust project</p>
+          <h1>REST and MCP for<br/><em>your database.</em></h1>
+          <p class="lead">pgvis reads your PostgreSQL or SQLite schema and generates a REST API, typed Model Context Protocol tools for agents, and an OpenAPI document.</p>
+          <div class="actions"><a class="btn primary" href="/quickstart/">Run the quick start</a><a class="btn secondary" href="https://github.com/pgvis/pgvis">Star on GitHub</a></div>
         </div>
         <figure class="schematic">
           <figcaption>Schema introspection</figcaption>

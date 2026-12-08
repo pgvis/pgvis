@@ -70,6 +70,7 @@ export default defineConfig({
       ],
       customCss: ["./src/styles/custom.css"],
       components: {
+        Head: "./src/components/DocsHead.astro",
         Pagination: "./src/components/DocPagination.astro",
         Footer: "./src/components/Footer.astro",
         MobileMenuToggle: "./src/components/MobileMenuToggle.astro",
@@ -79,14 +80,6 @@ export default defineConfig({
         {
           tag: "meta",
           attrs: { name: "theme-color", content: "#6366f1" },
-        },
-        {
-          tag: "meta",
-          attrs: {
-            name: "keywords",
-            content:
-              "pgvis, PostgREST alternative, MCP server, Model Context Protocol, Postgres REST API, OpenAPI 3.0, Rust database API, embeddable database API, LLM database tools",
-          },
         },
         { tag: "meta", attrs: { property: "og:image", content: `${SITE}/og-image.png` } },
         { tag: "meta", attrs: { property: "og:image:width", content: "1200" } },
