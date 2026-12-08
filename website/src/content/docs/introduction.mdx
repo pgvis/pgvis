@@ -33,4 +33,11 @@ pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. 
 | Database roles and row-level security | Applied inside each request transaction | No database role system |
 | Event delivery and read replicas | Opt-in LISTEN/NOTIFY and replica routing | Unavailable |
 
-The [architecture reference](/reference/architecture/) traces a request through the shared parser, planner, SQL renderer, and backend. For deployment, start with [roles and authentication](/guides/security/), then set [connection, cache, and query limits](/reference/configuration/).
+The [architecture reference](/reference/architecture/) traces a request through the shared parser, planner, SQL renderer, and backend.
+
+## Operate a deployment
+
+- [Route PostgreSQL reads to replicas](/reference/configuration/#read-replicas-postgres-only) using static standby DSNs or automatic physical standby discovery.
+- [Reconnect after primary failover](/reference/configuration/#failover-behaviour) with a writer endpoint or a multi-host DSN that follows an externally promoted primary.
+- [Cache REST reads by primary key](/reference/configuration/#what-gets-cached) on PostgreSQL or SQLite. See examples for single-column keys, composite keys, and collection reads.
+- [Set access policies](/guides/security/) and [bound query size and duration](/reference/configuration/#query-limits).

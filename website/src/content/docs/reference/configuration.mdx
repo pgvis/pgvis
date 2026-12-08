@@ -446,10 +446,18 @@ Counters describe a pool lifetime and reset when a drained endpoint is recreated
 
 #### Failover behaviour
 
-pgvis does **not** handle promotion. External tools (Patroni, pg_auto_failover, DNS/VIP) handle that. When the primary becomes unreachable:
-- Checkout failures report unavailability (503); an executing query can fail with an uncertain outcome and is never replayed
-- Once the external tool updates DNS/VIP, the next pool checkout resolves to the new primary
-- No manual restart required — `deadpool-postgres` evicts broken connections automatically
+Your PostgreSQL HA system elects and promotes the new primary. Give pgvis either a writer endpoint that follows the primary (DNS, VIP, or proxy) or a multi-host writer DSN. With a multi-host DSN, `target_session_attrs=read-write` makes new connections select a host accepting writes. For example, with credentials supplied by your deployment:
+
+```sh
+export PGVIS_DSN='host=pg-a,pg-b port=5432 user=authenticator dbname=app sslmode=require target_session_attrs=read-write'
+```
+
+| Event | What a client can expect |
+| --- | --- |
+| A standby becomes unhealthy or exceeds the lag limit | Eligible reads can use another reader or fall back to the primary. The standby can rejoin after a successful health check. |
+| The writer is unavailable | Failure to check out a writer connection returns HTTP 503. Lag-checked readers are excluded when the primary WAL position is unknown. |
+| A write loses its connection or times out during execution | Its outcome can be uncertain. pgvis never replays it. Check the application outcome before retrying a non-idempotent write. |
+| A standby has been promoted externally | New writer connections can reach it once the configured endpoint resolves to it or the multi-host DSN selects it. An existing pooled session keeps its original destination. A single-host DSN pinned to the failed machine needs a new address. |
 
 ### Data Cache
 
@@ -466,9 +474,16 @@ An optional in-memory cache for read responses. Off by default — when disabled
 
 #### What gets cached
 
-- **PK lookups** (every primary-key column filtered with `eq`, empty JSON path) are cached whenever the cache is enabled.
-- **List queries** are cached only when `cache_lists = true`.
-- **Queries with embeds**, **views**, **reads routed to read replicas**, reads with a `pre_request` hook, and reads returning database-supplied `response.status`/`response.headers` GUCs are never cached.
+The REST response cache works with PostgreSQL and SQLite. Enable `cache.enabled` to cache eligible reads, or start the CLI with `pgvis serve --cache-enabled`. By default, a primary-key lookup must have a direct, non-negated, single-value `eq` filter on **every** primary-key column.
+
+| Example request | With caching enabled and `cache_lists = false` |
+| --- | --- |
+| `GET /api/public/books?id=eq.1` where `id` is the PK | Eligible for PK caching. |
+| `GET /api/public/stock?warehouse_id=eq.3&sku=eq.A12` where the PK is `(warehouse_id, sku)` | Eligible because the request supplies both key columns. |
+| `GET /api/public/stock?warehouse_id=eq.3` with that same composite PK | A collection read. It needs `cache_lists = true` to qualify. |
+| `GET /api/public/books` or a read on a table with no PK | Also needs `cache_lists = true`. |
+
+These rules apply to direct table reads. Views, embeds, and requests with a `pre_request` hook bypass the cache. The router skips storing a response if PostgreSQL sets response headers or status, or if the read could have used a replica. That last check also covers an eligible read that actually fell back to the primary while a non-primary reader pool exists. MCP tool reads execute against the backend.
 
 The cache key computes a **256-bit keyed HMAC-SHA256** (random per-process key) over the database role (distinguishing `None` / `"default"` from `Some("anon")` / `"r:anon"`), canonicalized **JWT claims**, and the **rendered SQL and parameters**, combined with the table's current **generation**. This means each entry is unique per `(role, identity, query shape, table generation)`:
 
@@ -483,7 +498,7 @@ Invalidation is generation-based — nothing is scanned or cleared; a bumped gen
 - A **volatile** RPC call (a function that may modify data) invalidates **every** table's entries.
 - A schema cache reload invalidates everything, so no response cached against the old schema is served.
 
-Only the directly-written table is invalidated by a mutation: a write that cascades to other tables through foreign keys or triggers leaves their entries in place until they expire. The `ttl_seconds` window is the upper bound on staleness for such cases (and for a data-modifying function mislabeled `STABLE`/`IMMUTABLE` in the catalog, which won't trigger invalidation).
+Invalidation is local to the pgvis process that observes the write. Direct SQL writes and writes through another pgvis instance can leave a cached response valid until its TTL expires. Only the directly-written table is invalidated by a mutation: a write that cascades to other tables through foreign keys or triggers leaves their entries in place until they expire. The `ttl_seconds` window is the upper bound on staleness for such cases (and for a data-modifying function mislabeled `STABLE`/`IMMUTABLE` in the catalog, which won't trigger invalidation).
 
 #### Caveats — read before enabling
 
