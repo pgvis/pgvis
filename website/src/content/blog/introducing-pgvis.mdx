@@ -7,8 +7,6 @@ authorUrl: "https://www.linkedin.com/in/lavabokam/"
 tags: ["announcement", "open-source", "postgres", "mcp"]
 ---
 
-# Introducing pgvis
-
 We're excited to announce **pgvis** — an open-source Rust engine that turns any Postgres database into three things simultaneously:
 
 1. **MCP tools** for LLM agents
@@ -23,12 +21,6 @@ The rise of LLM agents created a new problem: how do you give an AI agent struct
 
 At the same time, we wanted PostgREST compatibility so existing tooling continues to work. And we wanted it in Rust for performance, safety, and embeddability.
 
-## What's Next
+## Try pgvis
 
-pgvis is in beta — no tagged releases yet, but `main` is exercised by the test suite. The Postgres and SQLite backends both work today across REST, OpenAPI, and MCP. On the roadmap:
-
-- MCP stdio hardening
-- MCP over SSE
-- Stable embed API and the first tagged release
-
-Check out the [Quick Start](/quickstart) to try it, or browse the [source on GitHub](https://github.com/pgvis/pgvis).
+The [quick start](/quickstart/) walks through a real table and its first request. See the [project roadmap](/vision/) for the current status of transports, observability, and the Rust library.

@@ -173,8 +173,8 @@ data: {"channel":"orders.new","payload":"{\"id\":42}","timestamp":"2025-06-01T12
 MCP does not support persistent subscriptions (no streaming). Clients use REST SSE for subscriptions.
 The tools are listed only when pub/sub is enabled and a pub/sub backend is
 attached (`McpServer::with_pubsub`, done for MCP over HTTP by
-`Builder::with_mcp_http`); `pubsub_publish` runs as `anon_role` through the
-same authorize path as REST, and is refused on a `read_only` server.
+`Builder::with_mcp_http`); `pubsub_publish` uses the HTTP caller’s role and claims through the
+same authorization path as REST, and is refused on a `read_only` server.
 
 ### Embedded Rust
 

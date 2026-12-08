@@ -1,0 +1,17 @@
+---
+import Head from "@astrojs/starlight/components/Head.astro";
+import StructuredData from "./StructuredData.astro";
+
+const { title, description } = Astro.locals.starlightRoute.entry.data;
+const url = new URL(Astro.url.pathname, Astro.site).href;
+---
+<Head />
+<StructuredData data={{
+  "@type": "TechArticle",
+  headline: title,
+  description,
+  url,
+  inLanguage: "en",
+  isPartOf: { "@id": new URL("/#website", Astro.site).href },
+  about: { "@id": new URL("/#software", Astro.site).href },
+}} />

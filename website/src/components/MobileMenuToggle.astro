@@ -1,0 +1,14 @@
+---
+import Default from "@astrojs/starlight/components/MobileMenuToggle.astro";
+---
+<Default />
+<script>
+  // Starlight tracks the open state on its wrapper. Expose it on the focused button too.
+  const toggle = document.querySelector("starlight-menu-button");
+  const button = toggle?.querySelector("button");
+  if (toggle && button) {
+    const sync = () => button.setAttribute("aria-expanded", String(toggle.getAttribute("aria-expanded") === "true"));
+    sync();
+    new MutationObserver(sync).observe(toggle, { attributes: true, attributeFilter: ["aria-expanded"] });
+  }
+</script>

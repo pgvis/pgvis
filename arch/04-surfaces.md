@@ -1,13 +1,6 @@
 # 04 — Surfaces: REST, OpenAPI, MCP
 
-A *surface* is a way to consume the same database engine. pgvis has three plus
-two delivery wrappers. The defining property: **every surface lowers its input
-into one `ApiRequest` and runs the same `plan_request` → `render` →
-`Backend::execute` pipeline.** A surface is an adapter, never a fork of the
-engine.
-
-Each surface is generated from the same `SchemaCache` and `Config`, and
-every request it accepts converges on one `ApiRequest`.
+REST and MCP translate data requests into an `ApiRequest` for the shared planner, SQL renderer, and backend. OpenAPI describes the routes using the same `SchemaCache` and `Config`.
 
 ```mermaid
 flowchart TB
@@ -41,7 +34,7 @@ Routes come from `RoutingConfig`
 | ------ | ----------- | ----------- |
 | Full path (default) | `schema_in_path = true` | `/{prefix}/{schema}/{table}`, `/{prefix}/{schema}/rpc/{fn}` |
 | Prefix only | `schema_in_path = false`, `prefix = "api"` | `/api/{table}` — schema from `Accept-Profile` header or `default_schema` |
-| PostgREST compat | `schema_in_path = false`, `prefix = ""` | `/{table}` — drop-in for existing PostgREST clients |
+| PostgREST compat | `schema_in_path = false`, `prefix = ""` | `/{table}` |
 
 Rather than registering one route per table (which would force a router rebuild
 on every schema reload), `build_app` registers a small set of **wildcard
@@ -116,8 +109,8 @@ deliberate parallel of `build_app` — same inputs, different surface
 
 For every exposed table: a `list` tool always; `create`/`update`/`delete` tools
 gated on `Table.insertable`/`updatable`/`deletable`. For every routine: a `call`
-tool. Tool names come from `RoutingConfig::mcp_tool_name` —
-`{schema}{separator}{verb}_{target}` (e.g. `public/list_users`), with the schema
+tool. The MCP layer generates tool names with an MCP-safe separator —
+`{schema}{separator}{verb}_{target}` (e.g. `public-list_users`), with the schema
 prefix omitted only for the default schema in non-schema-in-path mode. Each
 tool's `input_schema` mirrors the query DSL (`select`, `filters`, `order`,
 `limit`, `offset`; `rows` for create; `values`+`filters` for update; routine
@@ -142,11 +135,7 @@ tool name into `(schema, verb, target)`, maps the verb to a `RequestMethod`
 renders SQL and executes it end-to-end, returning real rows just like REST.
 Filter parsing reuses `query_params::parse_filter` (the exact parser REST uses),
 so the operator grammar is shared rather than a hand-rolled subset; `update`
-and `delete` fail closed on missing or malformed filters. There is no
-per-caller token on MCP yet: every call runs as `anon_role`, and when a
-`jwt_secret` is set without an `anon_role` the tools refuse to run. Transports
-are stdio (`serve_stdio`) and Streamable HTTP (`streamable_http_service`,
-mounted at `/mcp`) ([transport.rs](../crates/pgvis-mcp/src/transport.rs)).
+and `delete` fail closed on missing or malformed filters. Streamable HTTP authenticates the request and passes the caller’s role and claims to execution. Stdio has no per-call token and uses the configured anonymous role. If a JWT secret is configured without an anonymous role, stdio refuses the call. See [transport.rs](../crates/pgvis-mcp/src/transport.rs).
 
 ## Delivery wrappers
 

@@ -94,11 +94,11 @@ Rationale · Consequences · Status.**
   allocation per call (negligible vs network I/O).
 - **Status.** `[Implemented]`.
 
-## 7. One `ApiRequest`, shared by every surface
+## 7. One `ApiRequest` for REST and MCP data operations
 
 - **Context.** REST and MCP (and future surfaces) must not each re-implement
   resolution and SQL.
-- **Decision.** Every surface lowers input to
+- **Decision.** REST and MCP lower data requests to
   [`ApiRequest`](../crates/pgvis-core/src/plan/types.rs) and calls the same
   `plan_request`.
 - **Rationale.** Schema resolution, disambiguation, dialect gating, and SQL gen

@@ -28,6 +28,7 @@ export default defineConfig({
       },
     }),
     starlight({
+      disable404Route: true,
       title: "pgvis",
       description:
         "Turn any Postgres database into MCP tools, a PostgREST-compatible REST API, and an OpenAPI 3.0 spec — from one I/O-free Rust engine.",
@@ -39,41 +40,46 @@ export default defineConfig({
           href: "https://github.com/pgvis/pgvis",
         },
       ],
+      expressiveCode: { defaultProps: { wrap: true } },
+      tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 2 },
       sidebar: [
         {
-          label: "Getting Started",
+          label: "Get started",
           items: [
             { label: "Introduction", slug: "introduction" },
-            { label: "Quick Start", slug: "quickstart" },
             { label: "Installation", slug: "installation" },
+            { label: "Quick start", slug: "quickstart" },
           ],
         },
         {
-          label: "Guides",
-          autogenerate: { directory: "guides" },
+          label: "Interfaces",
+          items: ["guides/rest-api", "guides/mcp", "reference/openapi"],
+        },
+        {
+          label: "Integrations",
+          items: ["guides/pubsub", "guides/embedding"],
+        },
+        {
+          label: "Operations",
+          items: ["guides/security", "guides/replicas", "guides/caching"],
         },
         {
           label: "Reference",
-          autogenerate: { directory: "reference" },
+          items: ["reference/configuration", "reference/architecture"],
         },
       ],
       customCss: ["./src/styles/custom.css"],
       components: {
+        Head: "./src/components/DocsHead.astro",
+        Pagination: "./src/components/DocPagination.astro",
         Footer: "./src/components/Footer.astro",
+        MobileMenuToggle: "./src/components/MobileMenuToggle.astro",
         SiteTitle: "./src/components/SiteTitle.astro",
       },
       head: [
         {
           tag: "meta",
           attrs: { name: "theme-color", content: "#6366f1" },
-        },
-        {
-          tag: "meta",
-          attrs: {
-            name: "keywords",
-            content:
-              "pgvis, PostgREST alternative, MCP server, Model Context Protocol, Postgres REST API, OpenAPI 3.0, Rust database API, embeddable database API, LLM database tools",
-          },
         },
         { tag: "meta", attrs: { property: "og:image", content: `${SITE}/og-image.png` } },
         { tag: "meta", attrs: { property: "og:image:width", content: "1200" } },

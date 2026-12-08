@@ -186,18 +186,9 @@ pub fn build_mcp_resources(cache: &SchemaCache, config: &Config) -> Vec<McpResou
 /// This is the MCP equivalent of the REST handler's dispatch logic. Both
 /// convert their input format to `ApiRequest` and run through the same pipeline.
 ///
-/// # Auth model
-///
-/// MCP tool calls always execute as [`Config::anon_role`]. Unlike the REST path
-/// (which extracts and verifies a JWT from the `Authorization` header), the MCP
-/// surface has no token-passing mechanism in the current protocol. For stdio
-/// transport this is acceptable because the process itself is trusted (e.g.
-/// Claude Desktop launches it). For Streamable HTTP deployments, consider
-/// placing an auth proxy in front of the MCP endpoint or implementing
-/// session-level token injection in a future protocol revision.
-/// Handle an MCP tool call without a per-request HTTP caller identity
-/// (runs as `config.anon_role`, refusing when `jwt_secret` is set and
-/// `anon_role` is unset).
+/// This entry point uses the configured anonymous identity. When JWT verification
+/// is enabled without an anonymous role, it refuses the call. Streamable HTTP
+/// passes the verified request identity to [`handle_tool_call_with_auth`].
 pub async fn handle_tool_call(
     call: &McpToolCall,
     cache: &SchemaCache,

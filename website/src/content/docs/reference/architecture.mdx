@@ -1,9 +1,9 @@
 ---
 title: Architecture
-description: How pgvis is structured internally.
+description: Trace a pgvis request from REST or MCP through the shared planner and SQL renderer to PostgreSQL or SQLite, and see how schema reloads work.
 ---
 
-pgvis is a seven-crate Rust workspace. All dependencies point inward to the I/O-free core — the engine is embeddable, testable, and backend-agnostic.
+A request enters through REST or MCP, becomes a plan in the I/O-free core, and runs on the selected backend. OpenAPI reads the schema cache directly. Follow the [request lifecycle](#request-lifecycle) or use the crate map below to find the implementation.
 
 ## Crate Map
 
@@ -60,22 +60,20 @@ flowchart TB
 | Parse | The query string is kept as ordered pairs (repeated keys preserved) and parsed into `SelectItem`s, `Filter`s, `LogicTree`s, `OrderTerm`s, a `RangeSpec`, a `CursorSpec` and the JSON `RequestBody` |
 | Plan | Tables, columns and mutation bodies validated; embeds, RPC overloads and the cursor resolved; dialect capabilities checked → `ReadPlan`, `MutatePlan`, `CallPlan` or `InspectPlan` |
 | Render | `$1, $2, …` placeholders — never string interpolation |
-| Data cache | Reads only, when enabled and no `pre_request` hook is set. After execution a read is stored, a mutation bumps its table's generation, a volatile RPC bumps the global generation |
+| Data cache | Eligible REST reads can reuse a cached response. Committed table writes invalidate the target table, and committed volatile RPCs invalidate all entries. See [response caching](/guides/caching/). |
 | Execute | One pipelined flight, mutation guards checked on the row count, then `COMMIT` or `ROLLBACK` — see [The Postgres Executor](#the-postgres-executor) |
 | Format | JSON body (table reads forward Postgres's JSON text as bytes), `Content-Range` (`206` when more rows remain), `Location`, `X-Next-Cursor`, and the `response.status` / `response.headers` overrides |
 
 ### MCP path
 
-An MCP tool call takes the same parse → plan → render → execute route, entering through the tool name instead of a URL. Over Streamable HTTP (`/mcp`), pre-body JWT middleware authenticates callers first and propagates their verified role and claims to `ExecContext` (enforcing PostgreSQL RLS), while `Host`/`Origin` validation and bounded session limits (`BoundedSessionManager`) protect the endpoint. Stdio runs as `anon_role`. Mutations executed via MCP invalidate the shared REST data cache, and each call is bounded by `statement_timeout_ms` plus one second.
+An MCP tool call takes the same parse → plan → render → execute route, entering through the tool name instead of a URL. Over Streamable HTTP (`/mcp`), pre-body JWT middleware authenticates callers first and propagates their verified role and claims to `ExecContext` (enforcing PostgreSQL RLS), while `Host`/`Origin` validation and bounded session limits (`BoundedSessionManager`) protect the endpoint. Stdio uses the configured `anon_role`, or the DSN role when authentication is unset. Mutations executed via MCP invalidate the shared REST data cache, and each call is bounded by `statement_timeout_ms` plus one second.
 
 ```mermaid
 flowchart TB
     call(["MCP tool call<br/>stdio or Streamable HTTP"]) --> name["<b>parse_tool_name</b><br/>schema, verb, target"]
     name --> args["<b>Arguments → ApiRequest</b><br/>same struct as REST"]
     args --> shared["<b>plan + render</b><br/>same as REST"]
-    shared --> anon{"anon allowed?"}
-    anon -->|no| refused(["PGRST302 tool error"])
-    anon -->|yes| exec["<b>Backend::execute</b><br/>as anon_role, bounded"]
+    shared --> exec["<b>Backend::execute</b><br/>with caller role and timeout"]
     exec --> result(["MCP tool result<br/>JSON content"])
 ```
 
@@ -276,7 +274,7 @@ flowchart TB
     health["<b>Health monitor</b><br/>reachability + lag"] -.->|"stable reader entries"| pick
 ```
 
-`is_mutation` is set for table writes and volatile function calls. Shared plan analysis sets `require_primary` for unverified reads, views, foreign/nonpermanent tables, inheritance parents, RLS, computed relationships and explicit casts/aggregates. Pre-request hooks also stay primary. Reader execution uses READ ONLY, with a transaction-level recovery assertion for lag-checked/discovered standbys. No execution error is replayed. A failed checkout on a reader is retried once on the next eligible reader before falling back to the primary.
+`is_mutation` is set for table writes and volatile function calls. Shared plan analysis sets `require_primary` for unverified reads, views, foreign/nonpermanent tables, inheritance parents, RLS, computed relationships and explicit casts/aggregates. Pre-request hooks also stay primary. Reader execution uses READ ONLY, with a transaction-level recovery assertion for lag-checked/discovered standbys. No execution error is replayed. pgvis tries at most two reader checkouts before falling back to the primary.
 
 A background health monitor runs every `health_check_interval_ms`. It probes over its own one-connection pools with short timeouts — never the request pools, so a saturated but healthy replica is not mistaken for a dead one — and checks every replica concurrently, each under a deadline. A replica is excluded when unreachable or when its replication lag exceeds `max_replication_lag_bytes` (0 disables the lag check). Eligibility belongs to stable pool entries in a brief mutex-protected topology snapshot; `eligible_readers()` exposes the current count.
 
@@ -313,7 +311,7 @@ Real networks gain more, since every saved round trip costs 0.3–1 ms. Bodies f
 4. **Hand-rolled SQL builder** — full control over output, no ORM abstraction cost.
 5. **Object-safe `Backend`** — `BoxFuture` return type enables `Arc<dyn Backend>`.
 6. **winnow parsers** — zero-allocation parser combinators for the query DSL.
-7. **PostgREST-compatible** — same DSL, same headers, same error codes. Drop-in replacement.
+7. **PostgREST-compatible** — supports PostgREST query syntax, preferences, and error shapes. See the [REST guide](/guides/rest-api/) for supported operations.
 
 For the detailed architecture documents, see the [`arch/`](https://github.com/pgvis/pgvis/tree/main/arch) directory:
 

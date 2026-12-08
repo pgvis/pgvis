@@ -7,8 +7,11 @@ const { siteTitleHref } = Astro.locals.starlightRoute;
   <img src="/mark-prism.svg" width="48" height="48" alt="" aria-hidden="true" />
   <span class="pgvis-wordmark" translate="no">pg<span class="vis">vis</span></span>
 </a>
+<a class="docs-home" href="/introduction/">Docs</a>
 
 <style>
+  .docs-home { align-self: center; margin-left: .75rem; padding-left: .75rem; border-left: 1px solid var(--sl-color-gray-5); font-size: .9rem; font-weight: 600; color: var(--sl-color-text); text-decoration: none; }
+  .docs-home:hover { text-decoration: underline; }
   .site-title {
     align-items: center;
     text-decoration: none;

@@ -1,9 +1,11 @@
 ---
 title: REST API
-description: Complete reference for the PostgREST-compatible REST API.
+description: Query PostgreSQL or SQLite with pgvis REST endpoints. Find examples for PostgREST-style filters, joins, pagination, mutations, and PostgreSQL function calls.
 ---
 
-pgvis exposes a PostgREST-compatible REST API. If you've used PostgREST before, the query DSL is identical — existing clients work unchanged.
+This guide covers the PostgREST query syntax implemented by pgvis. Start with [routes](#route-structure), [filters](#filtering), or [mutations](#mutations). PostgreSQL additionally supports [function calls](#rpc-function-calls).
+
+The examples use a local server on port 3000 and sample tables named `users`, `items`, and `orders`. Substitute your own table names, or follow the [quick start](/quickstart/) for a catalog with seed data.
 
 ## Route Structure
 
@@ -15,14 +17,14 @@ Routes are determined by the [`routing`](/reference/configuration#routing) confi
 |--------|------|---------|
 | `GET` | `/api/{schema}/{table}` | List rows (`HEAD`: headers only) |
 | `POST` | `/api/{schema}/{table}` | Insert rows |
-| `PATCH` | `/api/{schema}/{table}` | Update rows |
+| `PATCH`, `PUT` | `/api/{schema}/{table}` | Update matching rows. Both methods use the same update plan. |
 | `DELETE` | `/api/{schema}/{table}` | Delete rows |
 | `POST` | `/api/{schema}/rpc/{function}` | Call a function |
 | `GET` | `/api/{schema}/rpc/{function}` | Call a non-volatile function |
 | `GET` | `/api/` | Exposed schemas, or the OpenAPI 3.0 spec |
-| `GET` | `/pgvis/cache` | Data cache stats/settings and pool occupancy |
+| `GET` | `/pgvis/cache` | Opt-in diagnostics for the data cache and connection pool |
 
-`GET /api/` returns `{"schemas": [...], "hint": ...}` by default; send `Accept: application/openapi+json` to get the OpenAPI 3.0 document instead (`404 PGRST404` when `openapi_mode` is disabled). Both `GET /api/` and `GET /pgvis/cache` authenticate exactly like the data API: when a `jwt_secret` is configured and there is no `anon_role`, an anonymous request gets `401`.
+`GET /api/` returns `{"schemas": [...], "hint": ...}` by default; send `Accept: application/openapi+json` to get the OpenAPI 3.0 document instead (`404 PGRST404` when `openapi_mode` is disabled). Enable `diagnostics_enabled` to mount `/pgvis/cache`. Both `GET /api/` and `GET /pgvis/cache` authenticate exactly like the data API: when a `jwt_secret` is configured and there is no `anon_role`, an anonymous request gets `401`.
 
 Example:
 ```bash
@@ -51,13 +53,13 @@ Use the `select` query parameter to choose which columns appear in the response.
 
 ```bash
 # All columns (default when select is omitted)
-curl "/api/public/users"
+curl "http://127.0.0.1:3000/api/public/users"
 
 # Specific columns
-curl "/api/public/users?select=id,name,email"
+curl "http://127.0.0.1:3000/api/public/users?select=id,name,email"
 
 # All columns explicitly
-curl "/api/public/users?select=*"
+curl "http://127.0.0.1:3000/api/public/users?select=*"
 ```
 
 ### Column renaming
@@ -65,7 +67,7 @@ curl "/api/public/users?select=*"
 Rename columns in the response using `:` syntax:
 
 ```bash
-curl "/api/public/users?select=user_id:id,display_name:name"
+curl "http://127.0.0.1:3000/api/public/users?select=user_id:id,display_name:name"
 ```
 
 Response:
@@ -78,7 +80,7 @@ Response:
 Cast a column with `::type`; the cast is rendered as `CAST(col AS type)`. Array types are accepted:
 
 ```bash
-curl "/api/public/items?select=id,price::text,tags::text[]"
+curl --globoff "http://127.0.0.1:3000/api/public/items?select=id,price::text,tags::text[]"
 ```
 
 The type name is restricted to letters, digits, `_`, spaces and `[]`; anything else is a `400`.
@@ -88,7 +90,7 @@ The type name is restricted to letters, digits, `_`, spaces and `[]`; anything e
 Use `->` (JSON) and `->>` (text) to reach into `json`/`jsonb` columns, in both `select` and filters:
 
 ```bash
-curl "/api/public/items?select=id,color:metadata->>color&metadata->>color=eq.red"
+curl "http://127.0.0.1:3000/api/public/items?select=id,color:metadata->>color&metadata->>color=eq.red"
 ```
 
 ### Aggregates
@@ -96,7 +98,7 @@ curl "/api/public/items?select=id,color:metadata->>color&metadata->>color=eq.red
 When aggregates are enabled (`aggregates_enabled = true` in config):
 
 ```bash
-curl "/api/public/items?select=category,total_price:price.sum(),avg_price:price.avg()"
+curl "http://127.0.0.1:3000/api/public/items?select=category,total_price:price.sum(),avg_price:price.avg()"
 ```
 
 Supported aggregate functions: `count`, `sum`, `avg`, `min`, `max`. The non-aggregated columns in `select` become the `GROUP BY` (here: `category`); there is no separate `group` parameter. A cast after the aggregate applies to its result (`price.sum()::int`). With aggregates disabled the request fails with `400 PGRST123`.
@@ -125,7 +127,7 @@ Filters use the `column=operator.value` syntax on query parameters. Any query pa
 
 ```bash
 # Items priced between 10 and 100
-curl "/api/public/items?price=gte.10&price=lte.100"
+curl "http://127.0.0.1:3000/api/public/items?price=gte.10&price=lte.100"
 ```
 
 ### Pattern Matching
@@ -141,10 +143,10 @@ Use `*` as the wildcard character (mapped to `%` in SQL):
 
 ```bash
 # Names starting with "A"
-curl "/api/public/users?name=like.A*"
+curl "http://127.0.0.1:3000/api/public/users?name=like.A*"
 
 # Case-insensitive search
-curl "/api/public/items?name=ilike.*phone*"
+curl "http://127.0.0.1:3000/api/public/items?name=ilike.*phone*"
 ```
 
 > **Note:** `ilike`, `match`, and `imatch` are Postgres-only. On SQLite, `ilike` is automatically rewritten to a `LIKE` with `LOWER()`.
@@ -160,10 +162,10 @@ Valid `is` values: `null`, `notnull`, `true`, `false`, `unknown`.
 
 ```bash
 # Rows where deleted_at is NULL
-curl "/api/public/users?deleted_at=is.null"
+curl "http://127.0.0.1:3000/api/public/users?deleted_at=is.null"
 
 # Rows where active is true
-curl "/api/public/users?active=is.true"
+curl "http://127.0.0.1:3000/api/public/users?active=is.true"
 ```
 
 ### Set Operators
@@ -174,7 +176,7 @@ curl "/api/public/users?active=is.true"
 
 ```bash
 # Items in specific categories
-curl "/api/public/items?category=in.(electronics,books,clothing)"
+curl "http://127.0.0.1:3000/api/public/items?category=in.(electronics,books,clothing)"
 ```
 
 ### Array / JSONB Operators (Postgres only)
@@ -187,10 +189,10 @@ curl "/api/public/items?category=in.(electronics,books,clothing)"
 
 ```bash
 # Array contains value
-curl "/api/public/items?tags=cs.{electronics,sale}"
+curl --globoff "http://127.0.0.1:3000/api/public/items?tags=cs.{electronics,sale}"
 
 # JSONB contains
-curl "/api/public/items?metadata=cs.{\"featured\":true}"
+curl --globoff "http://127.0.0.1:3000/api/public/items?metadata=cs.{\"featured\":true}"
 ```
 
 ### Range Operators (Postgres only)
@@ -216,7 +218,7 @@ Optional language config:
 
 ```bash
 # Full-text search with English config
-curl "/api/public/articles?body=fts(english).postgresql+tutorial"
+curl "http://127.0.0.1:3000/api/public/articles?body=fts(english).postgresql+tutorial"
 ```
 
 ### Quantifiers
@@ -236,19 +238,19 @@ Prefix any operator with `not.` to negate it:
 
 ```bash
 # Not equal
-curl "/api/public/items?status=not.eq.archived"
+curl "http://127.0.0.1:3000/api/public/items?status=not.eq.archived"
 
 # Not in list
-curl "/api/public/items?category=not.in.(deprecated,removed)"
+curl "http://127.0.0.1:3000/api/public/items?category=not.in.(deprecated,removed)"
 
 # Not null
-curl "/api/public/users?email=not.is.null"
+curl "http://127.0.0.1:3000/api/public/users?email=not.is.null"
 
 # Not like
-curl "/api/public/items?name=not.like.*test*"
+curl "http://127.0.0.1:3000/api/public/items?name=not.like.*test*"
 
 # Not matching regex
-curl "/api/public/users?email=not.match.^temp"
+curl "http://127.0.0.1:3000/api/public/users?email=not.match.^temp"
 ```
 
 ---
@@ -261,21 +263,21 @@ Combine filters with boolean logic using `and=` and `or=` query parameters.
 
 ```bash
 # Items that are either cheap OR in electronics
-curl "/api/public/items?or=(price.lt.10,category.eq.electronics)"
+curl "http://127.0.0.1:3000/api/public/items?or=(price.lt.10,category.eq.electronics)"
 ```
 
 ### Basic AND (explicit)
 
 ```bash
 # Items that are expensive AND in stock
-curl "/api/public/items?and=(price.gt.100,in_stock.is.true)"
+curl "http://127.0.0.1:3000/api/public/items?and=(price.gt.100,in_stock.is.true)"
 ```
 
 ### Nested logic
 
 ```bash
 # (price < 10 OR price > 1000) AND category = electronics
-curl "/api/public/items?and=(or(price.lt.10,price.gt.1000),category.eq.electronics)"
+curl "http://127.0.0.1:3000/api/public/items?and=(or(price.lt.10,price.gt.1000),category.eq.electronics)"
 ```
 
 ### Combining with regular filters
@@ -284,7 +286,7 @@ Regular query parameter filters are ANDed together. Logic filters combine with t
 
 ```bash
 # in_stock = true AND (category = books OR category = electronics)
-curl "/api/public/items?in_stock=is.true&or=(category.eq.books,category.eq.electronics)"
+curl "http://127.0.0.1:3000/api/public/items?in_stock=is.true&or=(category.eq.books,category.eq.electronics)"
 ```
 
 ---
@@ -295,13 +297,13 @@ Use the `order` query parameter:
 
 ```bash
 # Single column ascending (default direction)
-curl "/api/public/items?order=name"
+curl "http://127.0.0.1:3000/api/public/items?order=name"
 
 # Explicit direction
-curl "/api/public/items?order=price.desc"
+curl "http://127.0.0.1:3000/api/public/items?order=price.desc"
 
 # Multiple columns
-curl "/api/public/items?order=category.asc,price.desc"
+curl "http://127.0.0.1:3000/api/public/items?order=category.asc,price.desc"
 ```
 
 ### Null ordering
@@ -310,10 +312,10 @@ Control where NULLs appear:
 
 ```bash
 # NULLs first
-curl "/api/public/items?order=price.asc.nullsfirst"
+curl "http://127.0.0.1:3000/api/public/items?order=price.asc.nullsfirst"
 
 # NULLs last
-curl "/api/public/items?order=price.desc.nullslast"
+curl "http://127.0.0.1:3000/api/public/items?order=price.desc.nullslast"
 ```
 
 ---
@@ -326,10 +328,10 @@ Classic pagination with `limit` and `offset`:
 
 ```bash
 # First 10 rows
-curl "/api/public/items?limit=10"
+curl "http://127.0.0.1:3000/api/public/items?limit=10"
 
 # Page 3 (rows 21-30)
-curl "/api/public/items?limit=10&offset=20"
+curl "http://127.0.0.1:3000/api/public/items?limit=10&offset=20"
 ```
 
 The response includes a `Content-Range` header (the total is `*` unless a count is requested):
@@ -341,7 +343,7 @@ Content-Range: 20-29/*
 To get the total count, use `Prefer: count=exact`:
 
 ```bash
-curl "/api/public/items?limit=10" -H "Prefer: count=exact"
+curl "http://127.0.0.1:3000/api/public/items?limit=10" -H "Prefer: count=exact"
 # 206 Partial Content
 # Content-Range: 0-9/156
 ```
@@ -354,7 +356,7 @@ For large datasets, cursor-based (keyset) pagination is more efficient than offs
 
 ```bash
 # First page: just specify the cursor column and limit
-curl "/api/public/items?order=id.asc&cursor_column=id&limit=10"
+curl "http://127.0.0.1:3000/api/public/items?order=id.asc&cursor_column=id&limit=10"
 ```
 
 The response includes an `X-Next-Cursor` header with the last row's cursor value:
@@ -367,7 +369,7 @@ Use that value for the next page:
 
 ```bash
 # Next page
-curl "/api/public/items?order=id.asc&cursor_column=id&cursor_value=10&limit=10"
+curl "http://127.0.0.1:3000/api/public/items?order=id.asc&cursor_column=id&cursor_value=10&limit=10"
 ```
 
 #### How it works
@@ -383,14 +385,14 @@ If `cursor_column` is omitted but the table has a primary key, the PK is used au
 
 ```bash
 # Uses the table's primary key as cursor column
-curl "/api/public/items?cursor_value=42&limit=10"
+curl "http://127.0.0.1:3000/api/public/items?cursor_value=42&limit=10"
 ```
 
 #### With descending order
 
 ```bash
 # Newest first, paginate backward
-curl "/api/public/items?order=id.desc&cursor_column=id&cursor_value=100&limit=10"
+curl "http://127.0.0.1:3000/api/public/items?order=id.desc&cursor_column=id&cursor_value=100&limit=10"
 # SQL: WHERE id < 100 ORDER BY id DESC LIMIT 10
 ```
 
@@ -425,7 +427,7 @@ flowchart LR
 
 ```bash
 # Orders with their user (orders.user_id → users.id)
-curl "/api/public/orders?select=id,total,users(id,name)"
+curl "http://127.0.0.1:3000/api/public/orders?select=id,total,users(id,name)"
 ```
 
 Response:
@@ -443,7 +445,7 @@ Response:
 
 ```bash
 # Users with their orders (users.id ← orders.user_id)
-curl "/api/public/users?select=id,name,orders(id,total,status)"
+curl "http://127.0.0.1:3000/api/public/users?select=id,name,orders(id,total,status)"
 ```
 
 Response:
@@ -464,7 +466,7 @@ Response:
 
 ```bash
 # Orders with their items (via order_items junction)
-curl "/api/public/orders?select=id,total,items(id,name,price)"
+curl "http://127.0.0.1:3000/api/public/orders?select=id,total,items(id,name,price)"
 ```
 
 pgvis automatically detects M2M relationships through junction tables.
@@ -473,31 +475,31 @@ pgvis automatically detects M2M relationships through junction tables.
 
 ```bash
 # Users → Orders → Items (three levels)
-curl "/api/public/users?select=id,name,orders(id,total,items(name,price))"
+curl "http://127.0.0.1:3000/api/public/users?select=id,name,orders(id,total,items(name,price))"
 ```
 
 ### Filtering on parent
 
 ```bash
 # Orders for a specific user, with items embedded
-curl "/api/public/orders?user_id=eq.1&select=id,total,items(*)"
+curl "http://127.0.0.1:3000/api/public/orders?user_id=eq.1&select=id,total,items(*)"
 ```
 
 ### Column selection on embedded resources
 
 ```bash
 # Only specific columns from the embedded resource
-curl "/api/public/orders?select=id,users(name,email)"
+curl "http://127.0.0.1:3000/api/public/orders?select=id,users(name,email)"
 ```
 
 ### Hints and inner joins
 
 ```bash
 # Disambiguate when two foreign keys link the same tables
-curl "/api/public/orders?select=id,users!orders_billing_user_fk(name)"
+curl "http://127.0.0.1:3000/api/public/orders?select=id,users!orders_billing_user_fk(name)"
 
 # Only orders that have at least one item (the embed acts as an inner join)
-curl "/api/public/orders?select=id,items!inner(name)"
+curl "http://127.0.0.1:3000/api/public/orders?select=id,items!inner(name)"
 ```
 
 An ambiguous embed without a hint is `300 PGRST201`; a missing relationship is `400 PGRST200`.
@@ -510,12 +512,12 @@ An ambiguous embed without a hint is `300 PGRST201`; a missing relationship is `
 
 ```bash
 # Single row
-curl -X POST "/api/public/items" \
+curl -X POST "http://127.0.0.1:3000/api/public/items" \
   -H "Content-Type: application/json" \
   -d '{"name": "Widget", "price": 9.99, "category": "gadgets"}'
 
 # Bulk insert
-curl -X POST "/api/public/items" \
+curl -X POST "http://127.0.0.1:3000/api/public/items" \
   -H "Content-Type: application/json" \
   -d '[{"name": "A", "price": 1.0}, {"name": "B", "price": 2.0}]'
 ```
@@ -540,13 +542,13 @@ Bodies are checked against the table before any SQL is built:
 
 ```bash
 # Insert or update on conflict (merge duplicates)
-curl -X POST "/api/public/items" \
+curl -X POST "http://127.0.0.1:3000/api/public/items" \
   -H "Content-Type: application/json" \
   -H "Prefer: resolution=merge-duplicates" \
   -d '{"id": 1, "name": "Updated Widget", "price": 12.99}'
 
 # Insert or ignore on conflict
-curl -X POST "/api/public/items" \
+curl -X POST "http://127.0.0.1:3000/api/public/items" \
   -H "Prefer: resolution=ignore-duplicates" \
   -d '{"id": 1, "name": "Ignored", "price": 0}'
 ```
@@ -557,12 +559,12 @@ Updates rows matching the filter criteria:
 
 ```bash
 # Update price for a specific item
-curl -X PATCH "/api/public/items?id=eq.1" \
+curl -X PATCH "http://127.0.0.1:3000/api/public/items?id=eq.1" \
   -H "Content-Type: application/json" \
   -d '{"price": 12.99}'
 
 # Update multiple rows
-curl -X PATCH "/api/public/items?category=eq.gadgets" \
+curl -X PATCH "http://127.0.0.1:3000/api/public/items?category=eq.gadgets" \
   -H "Content-Type: application/json" \
   -d '{"in_stock": false}'
 ```
@@ -575,10 +577,10 @@ Deletes rows matching the filter criteria:
 
 ```bash
 # Delete a specific item
-curl -X DELETE "/api/public/items?id=eq.1"
+curl -X DELETE "http://127.0.0.1:3000/api/public/items?id=eq.1"
 
 # Delete with multiple filters
-curl -X DELETE "/api/public/items?category=eq.deprecated&in_stock=is.false"
+curl -X DELETE "http://127.0.0.1:3000/api/public/items?category=eq.deprecated&in_stock=is.false"
 ```
 
 By default PATCH and DELETE answer `204 No Content`; send `Prefer: return=representation` to get the affected rows back with `200`.
@@ -589,7 +591,7 @@ By default PATCH and DELETE answer `204 No Content`; send `Prefer: return=repres
 
 ```bash
 # Delete the 10 oldest archived items
-curl -X DELETE "/api/public/items?status=eq.archived&order=created_at.asc&limit=10"
+curl -X DELETE "http://127.0.0.1:3000/api/public/items?status=eq.archived&order=created_at.asc&limit=10"
 # WHERE ctid IN (SELECT ctid FROM items WHERE status = $1 ORDER BY created_at ASC LIMIT 10)
 ```
 
@@ -606,11 +608,11 @@ Two guards are checked against the affected-row count **inside the transaction, 
 
 ```bash
 # Refuse (and roll back) if this would delete more than one row
-curl -X DELETE "/api/public/items?name=eq.Widget" \
+curl -X DELETE "http://127.0.0.1:3000/api/public/items?name=eq.Widget" \
   -H "Prefer: handling=strict, max-affected=1"
 
 # Update exactly one row, returning it as an object
-curl -X PATCH "/api/public/items?id=eq.1" \
+curl -X PATCH "http://127.0.0.1:3000/api/public/items?id=eq.1" \
   -H "Content-Type: application/json" \
   -H "Accept: application/vnd.pgrst.object+json" \
   -H "Prefer: return=representation" \
@@ -624,7 +626,7 @@ curl -X PATCH "/api/public/items?id=eq.1" \
 Use `Prefer: return=representation` to get the affected rows in the response:
 
 ```bash
-curl -X POST "/api/public/items" \
+curl -X POST "http://127.0.0.1:3000/api/public/items" \
   -H "Content-Type: application/json" \
   -H "Prefer: return=representation" \
   -d '{"name": "New Item", "price": 5.99}'
@@ -643,17 +645,17 @@ Database functions are called via `POST /api/{schema}/rpc/{function_name}`:
 
 ```bash
 # Call a function with arguments
-curl -X POST "/api/public/rpc/add" \
+curl -X POST "http://127.0.0.1:3000/api/public/rpc/add" \
   -H "Content-Type: application/json" \
   -d '{"a": 2, "b": 3}'
 
 # Function returning a set (table-like)
-curl -X POST "/api/public/rpc/search_items" \
+curl -X POST "http://127.0.0.1:3000/api/public/rpc/search_items" \
   -H "Content-Type: application/json" \
   -d '{"query": "widget"}'
 
 # Function with default parameters
-curl -X POST "/api/public/rpc/echo_params" \
+curl -X POST "http://127.0.0.1:3000/api/public/rpc/echo_params" \
   -H "Content-Type: application/json" \
   -d '{"name": "World"}'
 ```
@@ -679,7 +681,7 @@ The overload is chosen by argument **names**: a candidate must declare every sup
 On a `GET` call, every query parameter except the reserved words (`select`, `order`, `limit`, `offset`, …) is a named argument, passed through as text (so `zip=02134` stays `'02134'`). An unknown parameter name therefore resolves no overload and is a `404 PGRST202`.
 
 ```bash
-curl "/api/public/rpc/add?a=2&b=3"
+curl "http://127.0.0.1:3000/api/public/rpc/add?a=2&b=3"
 # 5
 ```
 
@@ -732,7 +734,7 @@ Controls what the response body contains after mutations:
 | `headers-only` | Return empty body with headers showing affected count |
 
 ```bash
-curl -X POST "/api/public/items" \
+curl -X POST "http://127.0.0.1:3000/api/public/items" \
   -H "Prefer: return=representation" \
   -d '{"name": "Test"}'
 ```
@@ -748,7 +750,7 @@ Controls whether and how total count is computed:
 | `estimated` | Accepted, but not computed yet: the total stays `*` |
 
 ```bash
-curl "/api/public/items?limit=10" -H "Prefer: count=exact"
+curl "http://127.0.0.1:3000/api/public/items?limit=10" -H "Prefer: count=exact"
 # Content-Range: 0-9/1523
 ```
 
@@ -783,10 +785,10 @@ Controls transaction end behaviour (requires `tx_allow_override = true` in confi
 
 ### `timezone`
 
-Parsed and echoed in `Preference-Applied`, but not yet applied to the session: the request runs in the database's configured timezone.
+PostgreSQL applies the requested `TimeZone` setting for the transaction. SQLite has no session time zone.
 
 ```bash
-curl "/api/public/events" -H "Prefer: timezone=America/New_York"
+curl "http://127.0.0.1:3000/api/public/events" -H "Prefer: timezone=America/New_York"
 ```
 
 ### `max-affected`
@@ -794,7 +796,7 @@ curl "/api/public/events" -H "Prefer: timezone=America/New_York"
 Fail the request, and roll it back, when a PATCH/DELETE (or insert) affects more than `N` rows. Only enforced together with `handling=strict`; see [Mutation guards](#mutation-guards).
 
 ```bash
-curl -X DELETE "/api/public/items?status=eq.old" \
+curl -X DELETE "http://127.0.0.1:3000/api/public/items?status=eq.old" \
   -H "Prefer: handling=strict, max-affected=10"
 # more than 10 matching rows → 400 PGRST124, nothing deleted
 ```
@@ -852,7 +854,7 @@ Preference-Applied: return=representation, count=exact
 
 ### Response body
 
-For table reads the body is Postgres's own `json_agg` text, forwarded to the client as bytes without being parsed and re-serialized. Numbers reach the client exactly as Postgres rendered them, and the text keeps Postgres's spacing (`{"id": 1, "name": "Widget"}`).
+For PostgreSQL table reads the body is Postgres's own `json_agg` text, forwarded to the client as bytes without being parsed and re-serialized. Numbers reach the client exactly as Postgres rendered them, and the text keeps Postgres's spacing (`{"id": 1, "name": "Widget"}`).
 
 ---
 
@@ -899,7 +901,7 @@ Errors follow PostgREST conventions with JSON body and appropriate HTTP status:
 | `PGRST301` | 401 | JWT invalid, wrong audience, not yet valid, or carries no role claim while no `anon_role` is set (500 if the configured key itself is unusable) |
 | `PGRST302` | 401 | JWT expired |
 | `PGRST404` | 404 | OpenAPI requested while `openapi_mode` is disabled |
-| `PGV001` | 400 | Operation not supported by this backend (501 for the unimplemented inspect endpoint) |
+| `PGV001` | 400 | Unsupported backend operation. A request for a privilege-filtered OpenAPI document returns 501 with this code. |
 | `PGV500` | 500 | Internal error |
 
 ### Database errors

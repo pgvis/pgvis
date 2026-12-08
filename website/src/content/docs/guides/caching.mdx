@@ -1,0 +1,48 @@
+---
+title: Response caching
+description: Enable the REST response cache and verify a primary-key cache hit using the quick-start database.
+---
+
+The REST router can reuse a table read from an in-memory cache on the same pgvis instance. PostgreSQL and SQLite both support this feature. MCP reads execute against the backend. The schema cache used for introspection is separate from this response cache.
+
+## Verify a primary-key hit
+
+Start with the SQLite catalog from the [quick start](/quickstart/). Stop its server and restart from the directory containing `pgvis-demo.db`. Enable diagnostics for this local check.
+
+```sh
+PGVIS_DIAGNOSTICS_ENABLED=true pgvis --dsn sqlite:./pgvis-demo.db \
+  serve --schema main --insecure-no-auth --cache-enabled
+```
+
+In a second terminal, repeat the same request with the same identity and query string. Fetch the counters before the default 60-second TTL expires.
+
+```sh
+curl 'http://127.0.0.1:3000/api/main/books?id=eq.1&select=title'
+curl 'http://127.0.0.1:3000/api/main/books?id=eq.1&select=title'
+curl 'http://127.0.0.1:3000/pgvis/cache'
+```
+
+On a fresh instance with only these requests, expect `stats.misses` and `stats.hits` to each be `1`. The first read loads the row from SQLite. The second reuses the cached result.
+
+<div class="cache-flow">
+
+```mermaid
+flowchart TB
+    accTitle: REST response cache lookup
+    accDescr: For a cacheable REST read, the router returns a hit directly. On a miss the backend executes the query. Only eligible responses are stored.
+    lookup{"Cache entry?"}
+    lookup -->|Hit| body["Cached result"]
+    lookup -->|Miss| db[("Query database")]
+    db --> store["Cache if eligible"]
+    store --> reply["Fresh result"]
+```
+
+</div>
+
+## Decide which reads qualify
+
+For primary-key caching, supply a single-value `eq` filter on each key column. With a key of `(warehouse_id, sku)`, a filter on `warehouse_id` alone is a collection read. Caching collections requires `cache_lists = true`. See the [eligibility examples](/reference/configuration/#what-gets-cached) for exclusions such as embeds, views, and replica-eligible reads with a non-primary reader pool.
+
+## Choose a freshness window
+
+A committed write through pgvis invalidates cached reads of its target table on that instance. An external SQL writer, another pgvis process, or a trigger that changes a different table can leave a cached response valid until expiry. Set `cache.ttl_seconds` to the staleness your application can tolerate. The [cache settings](/reference/configuration/#data-cache) also cap individual entries, total bytes, and entry count.

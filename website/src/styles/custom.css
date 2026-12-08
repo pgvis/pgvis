@@ -211,6 +211,10 @@ pre.mermaid .activation2 {
   :root pre.mermaid svg {
     min-width: 480px;
   }
+
+  :root .cache-flow pre.mermaid svg {
+    min-width: 100%;
+  }
 }
 
 /* Identifiers in tables (env vars, routes, config keys) must not break
@@ -218,3 +222,39 @@ pre.mermaid .activation2 {
 .sl-markdown-content td code {
   white-space: nowrap;
 }
+
+/* Keep the reading column and both navigation rails usable on small laptops. */
+:root {
+  --sl-content-width: 49rem;
+  --sl-sidebar-width: clamp(14rem, 19vw, 18rem);
+}
+:root[data-theme="light"] {
+  --sl-color-bg-nav: #faf9fd;
+  --sl-color-bg-sidebar: #faf9fd;
+}
+main h1 { letter-spacing: -.045em; line-height: 1.12; }
+.sl-markdown-content h2 { letter-spacing: -.03em; }
+.sl-markdown-content h3 { letter-spacing: -.02em; }
+.sl-markdown-content p { overflow-wrap: anywhere; }
+.sl-markdown-content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  padding-bottom: .25rem;
+  font-size: .94rem;
+}
+.sl-markdown-content th { background: var(--sl-color-bg-nav); }
+.sl-markdown-content :is(td, th) { padding: .55rem .75rem; vertical-align: top; }
+.sl-markdown-content td { min-width: min(8rem, 27vw); }
+.sl-markdown-content td:last-child { min-width: min(17rem, 60vw); }
+.sl-markdown-content tr:nth-child(even) { background: var(--sl-color-bg-sidebar); }
+.sl-markdown-content :is(.expressive-code, starlight-tabs) { min-width: 0; }
+
+:root pre.mermaid {
+  background-image: radial-gradient(var(--sl-color-gray-5) .7px, transparent .7px);
+  background-size: 14px 14px;
+}
+pre.mermaid .node rect { rx: 7px; ry: 7px; }
+pre.mermaid .flowchart-link { stroke-width: 1.7px; }
+
+.sl-markdown-content .project-action svg { margin-inline-end: .25em; vertical-align: -.12em; }

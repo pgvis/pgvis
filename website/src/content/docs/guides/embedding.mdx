@@ -1,15 +1,15 @@
 ---
 title: Embedding in Rust
-description: Use pgvis as a library in your Rust application.
+description: Embed pgvis in a Rust application with pgvis_lib::Builder. Mount REST and MCP routes in axum and call database operations in process.
 ---
 
-pgvis is not just a standalone server — it's a library you can embed in any Rust application. The `pgvis-lib` crate provides a `Builder` that assembles the full stack in one call.
+Use `pgvis_lib::Builder` to serve REST from an axum application, attach MCP over HTTP, or create a standalone stdio server. The pgvis CLI uses the same Builder. The PostgreSQL examples below read their DSN and credentials from the environment explicitly. Set `PGVIS_ANON_ROLE` to an existing request role your connection role can assume wherever the example reads it.
 
 ## Add the Dependency
 
 ```toml
 [dependencies]
-pgvis-lib = "0.1"
+pgvis-lib = { git = "https://github.com/pgvis/pgvis" }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 serde_json = "1"
@@ -20,9 +20,9 @@ The `pgvis-lib` crate includes all backends and MCP by default. Feature flags:
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `postgres` | ✓ | PostgreSQL backend |
-| `sqlite` | ✓ | SQLite backend |
-| `mcp` | ✓ | MCP server support |
+| `postgres` | Yes | PostgreSQL backend |
+| `sqlite` | Yes | SQLite backend |
+| `mcp` | Yes | MCP server support |
 
 `pgvis-lib` re-exports the crates it builds on — `pgvis_lib::pgvis_core`, `pgvis_lib::pgvis_router`, and (per feature) `pgvis_lib::pgvis_mcp`, `pgvis_lib::pgvis_postgres`, `pgvis_lib::pgvis_sqlite` — so you don't need to depend on them directly.
 
@@ -92,8 +92,12 @@ use pgvis_lib::Builder;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mcp = Builder::new("postgres://localhost/mydb")
-        .schemas(vec!["public"])
+    let mcp = Builder::new(std::env::var("PGVIS_DSN")?)
+        .config(pgvis_lib::pgvis_core::Config {
+            anon_role: Some(std::env::var("PGVIS_ANON_ROLE")?),
+            read_only: true,
+            ..Default::default()
+        })
         .build_mcp_server()
         .await?;
 
@@ -104,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-MCP tool calls always run as `anon_role` — see the [MCP guide](/guides/mcp#authentication).
+For PostgreSQL stdio, configure a least-privilege `anon_role`. Streamable HTTP uses the verified caller identity. See the [MCP authentication guide](/guides/mcp/#authentication).
 
 ## SQLite Backend
 
@@ -183,8 +187,11 @@ Use `build_components()` for access to the schema cache, backend, and other inte
 ```rust
 use pgvis_lib::Builder;
 
-let components = Builder::new("postgres://localhost/mydb")
-    .schemas(vec!["public"])
+let components = Builder::new(std::env::var("PGVIS_DSN")?)
+    .config(pgvis_lib::pgvis_core::Config {
+        anon_role: Some(std::env::var("PGVIS_ANON_ROLE")?),
+        ..Default::default()
+    })
     .build_components()
     .await?;
 
@@ -260,8 +267,11 @@ use pgvis_lib::pgvis_router::{AppState, CallerIdentity, build_router};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let components = Builder::new("postgres://localhost/mydb")
-        .schemas(vec!["public"])
+    let components = Builder::new(std::env::var("PGVIS_DSN")?)
+        .config(pgvis_lib::pgvis_core::Config {
+            anon_role: Some(std::env::var("PGVIS_ANON_ROLE")?),
+            ..Default::default()
+        })
         .build_components()
         .await?;
 
@@ -281,8 +291,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move { axum::serve(listener, router).await.ok(); });
 
     // Call a function in-process (same pipeline, no HTTP)
+    let caller = CallerIdentity::with_role(std::env::var("PGVIS_ANON_ROLE")?);
     let result = state
-        .call_rpc("public", "add", serde_json::json!({"a": 3, "b": 5}), &CallerIdentity::anonymous())
+        .call_rpc("public", "add", serde_json::json!({"a": 3, "b": 5}), &caller)
         .await?;
     println!("3 + 5 = {}", result.body); // 3 + 5 = [{"result":8}]
 
@@ -431,7 +442,11 @@ use pgvis_lib::Builder;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let pgvis_router = Builder::new("postgres://localhost/mydb")
+    let pgvis_router = Builder::new(std::env::var("PGVIS_DSN")?)
+        .config(pgvis_lib::pgvis_core::Config {
+            anon_role: Some(std::env::var("PGVIS_ANON_ROLE")?),
+            ..Default::default()
+        })
         .build()
         .await?;
 
@@ -464,12 +479,13 @@ A request dropped mid-flight never hands an open transaction back to the pool: i
 
 ## Read Replicas and Pool Status
 
-Set `config.replica.replica_dsns` or opt into `config.replica.discovery` and the `Builder` uses a replica-aware Postgres backend. Metadata-eligible base table reads and STABLE/IMMUTABLE RPCs can use readers; writes, VOLATILE RPCs, views, RLS, computed relationships and pre-request hooks stay primary. Reader transactions enforce READ ONLY. See [discovery and consistency limits](/reference/configuration/#read-replicas-postgres-only).
+Set `config.replica.replica_dsns` or opt into `config.replica.discovery` and the `Builder` uses a replica-aware Postgres backend. Metadata-eligible base table reads and STABLE/IMMUTABLE RPCs can use readers; writes, VOLATILE RPCs, views, RLS, computed relationships and pre-request hooks stay primary. Reader transactions enforce READ ONLY. See the [replica setup guide](/guides/replicas/) and [discovery and consistency limits](/reference/configuration/#read-replicas-postgres-only).
 
 ```rust
 use pgvis_lib::pgvis_core::config::{Config, ReplicaConfig};
 
 let config = Config {
+    anon_role: Some(std::env::var("PGVIS_ANON_ROLE")?),
     replica: ReplicaConfig {
         replica_dsns: vec!["postgres://replica1/mydb".into(), "postgres://replica2/mydb".into()],
         max_replication_lag_bytes: 10 * 1024 * 1024, // exclude replicas further behind
@@ -496,7 +512,7 @@ When the pool is exhausted, requests fail with `503` (`PGRST000`) rather than `5
 
 ## Data Cache
 
-Set `config.cache.enabled = true` to cache read responses in memory (primary-key lookups, plus list queries with `cache_lists = true`) for `ttl_seconds`, bounded by `max_entries`, `max_entry_bytes` (default 256 KiB), and `max_total_bytes` (default 64 MiB). REST, in-process, and MCP mutations on the same instance invalidate the affected table, and volatile RPCs and schema reloads invalidate everything. Views and replica-routed reads are never cached.
+Set `config.cache.enabled = true` to cache read responses in memory (primary-key lookups, plus list queries with `cache_lists = true`) for `ttl_seconds`, bounded by `max_entries`, `max_entry_bytes` (default 256 KiB), and `max_total_bytes` (default 64 MiB). Committed REST, in-process, and MCP mutations sharing that cache invalidate the affected table, and volatile RPCs and schema reloads invalidate everything. Views and replica-routed reads are never cached.
 
 ## Error Handling
 
@@ -506,7 +522,8 @@ Set `config.cache.enabled = true` to cache read responses in memory (primary-key
 - Introspection failed (insufficient permissions)
 
 ```rust
-match Builder::new("postgres://localhost/mydb").build().await {
+let builder = Builder::new(std::env::var("PGVIS_DSN")?).config(config);
+match builder.build().await {
     Ok(router) => { /* serve */ },
     Err(e) => {
         eprintln!("pgvis initialization failed: {e}");
@@ -550,7 +567,7 @@ All wired together with the same I/O-free core engine. The pipeline is:
 ApiRequest → plan_request() → ActionPlan → render() → SQL → execute() → QueryResult
 ```
 
-This pipeline is shared between REST dispatch and MCP tool execution — behaviour is identical regardless of surface.
+REST and MCP share planning and SQL execution. The REST router also looks up cached reads, while MCP enforces tool-specific guards such as requiring filters on update and delete.
 
 ## Pub/Sub (Real-time Messaging)
 
@@ -562,6 +579,7 @@ use pgvis_lib::pgvis_core::pubsub::PubSubConfig;
 use pgvis_lib::pgvis_core::config::Config;
 
 let config = Config {
+    anon_role: Some(std::env::var("PGVIS_ANON_ROLE")?),
     pubsub: PubSubConfig { enabled: true, ..Default::default() },
     ..Default::default()
 };

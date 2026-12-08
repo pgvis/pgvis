@@ -1,104 +1,51 @@
 ---
-title: Introduction
-description: What is pgvis, what it does, and why it exists.
+title: pgvis documentation
+description: Compare PostgreSQL and SQLite support in pgvis, choose REST or MCP, and find out how replicas, failover, and primary-key caching work.
 ---
 
+import FeatureDirectory from "../../components/FeatureDirectory.astro";
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-**pgvis** turns any PostgreSQL or SQLite database into a fully-featured API — a PostgREST-compatible REST endpoint, Model Context Protocol (MCP) tools for AI agents, and an OpenAPI 3.0 document — from a single Rust engine with zero glue code.
+pgvis reads table, column, and relationship metadata from PostgreSQL or SQLite. It uses that schema to serve a REST API, expose typed Model Context Protocol (MCP) tools, and generate an OpenAPI 3.0 document. Run it as a CLI or mount its router in a Rust application.
 
-## The Problem
-
-Building database APIs is repetitive. Building typed MCP tools for AI agents is new and manual. Keeping REST endpoints, API documentation, and agent tooling consistent is painful. And when you want to support more than one database, maintaining two query builders doubles the work.
-
-## The Solution
-
-Point pgvis at a database. It introspects the schema at startup, reloads it when the database signals a change, and serves that schema **three ways from one pipeline** — one query parser, one planner, one SQL builder:
-
-| Surface | What it does |
-|---------|-------------|
-| **REST** | A PostgREST-compatible HTTP API: the same query DSL, `Prefer` semantics, and `PGRST*` error codes. Existing PostgREST clients work unchanged. |
-| **MCP** | Every table and function becomes a typed [Model Context Protocol](https://modelcontextprotocol.io) tool an LLM agent can discover and call — no hand-written schemas. |
-| **OpenAPI** | An OpenAPI 3.0 document generated from the same introspected schema, always in sync with routes. |
-
-## Feature Highlights
-
-- **24 filter operators** — equality, comparison, pattern matching, full-text search, array/JSONB containment, range operators, IS DISTINCT FROM — plus `not.` negation and `any`/`all` quantifiers
-- **Logic filters** — combine conditions with `and=`/`or=` using nested boolean expressions
-- **Resource embedding** — traverse foreign-key relationships with `select=orders(items(*))` for nested JSON
-- **Cursor pagination** — keyset-based forward pagination via `cursor_column`/`cursor_value` with `X-Next-Cursor` header
-- **Offset/limit pagination** — classic pagination with `Content-Range` headers and exact/planned/estimated counts
-- **Mutations** — INSERT, UPDATE, DELETE with upsert (`Prefer: resolution=merge-duplicates`), bulk operations, and returning representations
-- **Mutation guards** — `limit`/`order` on PATCH/DELETE bound the rows changed; `Prefer: max-affected=N` (with `handling=strict`) and singular-object requests roll the transaction back when violated
-- **RPC** — call database functions with typed arguments; overloads resolved by argument names; volatile functions are refused on GET (405) and always run on the primary
-- **Database-raised errors** — `RAISE EXCEPTION` maps to 400, and `PTxyz` SQLSTATEs map to HTTP status `xyz`
-- **JWT authentication** — HS256/HS384/HS512 (32+ byte secrets) and RS256/EdDSA with required `exp` by default, `nbf`, optional `jwt_aud`/`jwt_iss`/`allowed_roles`, role switching, and Row-Level Security across REST, Pub/Sub, and Streamable HTTP `/mcp`
-- **Live schema reload** — `NOTIFY pgrst, 'reload schema'`, `SIGUSR1`, or a programmatic reload refreshes REST, OpenAPI, and MCP without a restart
-- **Pub/sub** — opt-in Postgres `LISTEN`/`NOTIFY` channels: subscribe over SSE, publish over REST or MCP, with optional per-caller authorization by a SQL function
-- **Data cache** — optional in-memory response cache for primary-key lookups (and, if enabled, list queries), invalidated on schema reload
-- **Read replicas** — lag-aware routing across health-checked Postgres replicas; writes and volatile calls go to the primary
-- **PostgreSQL 18** — virtual generated columns, `NOT VALID` NOT NULL constraints, and temporal (`WITHOUT OVERLAPS`) keys are introspected correctly
-- **Two backends** — PostgreSQL and SQLite from the same engine, auto-detected from DSN
-- **Embeddable** — use `pgvis-lib` as a Rust library in your own axum app
-
-## Key Properties
-
-| Property | Details |
-|----------|---------|
-| **One engine, three surfaces** | REST, OpenAPI, and MCP share the planner and SQL builder — they stay consistent by construction |
-| **Backend-agnostic** | An I/O-free core works with any database implementing the `Backend` trait. A `Dialect` capability system gates features per backend |
-| **PostgREST-compatible** | Same query DSL, same `Prefer` header semantics, same `PGRST*` error codes — drop-in replacement |
-| **Safe by construction** | Parameterized SQL (never string interpolation), JWT auth, role switching, RLS, statement timeouts. MCP update/delete tools refuse calls without a valid filter |
-| **Secure defaults** | `pgvis serve` and `pgvis_lib::Builder` fail closed without `jwt_secret` or `anon_role` unless opted into `--insecure-no-auth` / `.insecure_no_auth()`; `pgvis serve` binds `127.0.0.1` with concurrency/body caps; `max_rows` defaults to `1000`; both TOML files and `PGVIS_*` env vars reject unknown keys; `/pgvis/cache` diagnostics and verbose errors are off by default; `GET /healthz` provides unauthenticated liveness |
-| **Fast by design** | On Postgres, BEGIN, role/claims, the pre-request hook, and the query go out as one pipelined flight, then COMMIT. Table reads forward Postgres's JSON text as bytes; bulk inserts bind one JSON parameter (`json_populate_recordset`); an exhausted pool returns 503 |
-| **A library, not just a server** | Embed pgvis in any Rust application via `pgvis-lib::Builder` |
-
-## Architecture at a Glance
-
-```mermaid
-flowchart TB
-    req(["HTTP request · MCP tool call"])
-    subgraph core ["pgvis-core · I/O-free"]
-        direction LR
-        parse["<b>Parse</b><br/>ApiRequest"] --> plan["<b>Plan</b><br/>ActionPlan"] --> render["<b>Render</b><br/>parameterized SQL"]
-    end
-    subgraph edge ["backend + surface"]
-        direction LR
-        exec["<b>Execute</b><br/>Backend::execute"] --> fmt["<b>Format</b><br/>JSON + headers"]
-    end
-    cache[("Schema cache")] -.-> plan
-    req --> parse
-    render --> exec
-    exec <--> db[("Postgres / SQLite")]
-    fmt --> resp(["Response"])
-```
-
-1. **Parse** — the query DSL, filters, cursor and `Prefer` header become an `ApiRequest`.
-2. **Plan** — validated against the schema cache, joins resolved, into an `ActionPlan`.
-3. **Render** — dialect-aware, CTE-wrapped SQL with every value bound as a parameter.
-4. **Execute** — the backend runs it (a pipelined Postgres transaction, or a SQLite connection).
-5. **Format** — JSON body plus `Content-Range`, `X-Next-Cursor` and the other response headers.
-
-Seven crates, all dependencies pointing inward to the I/O-free core:
-
-| Crate | Role |
-|-------|------|
-| `pgvis-core` | Parser, planner, SQL builder, schema cache types |
-| `pgvis-postgres` | Postgres backend (pool, introspection, execution, read replicas, LISTEN/NOTIFY) |
-| `pgvis-sqlite` | SQLite backend (introspection, execution) |
-| `pgvis-router` | axum REST router, OpenAPI generator, pub/sub SSE endpoints |
-| `pgvis-mcp` | MCP tool generation, execution, stdio + HTTP transport |
-| `pgvis-lib` | `Builder` facade — the single way to assemble the stack; schema reloader |
-| `pgvis-server` | The `pgvis` CLI binary |
-
-## Next Steps
+## Start here
 
 <CardGrid>
-  <LinkCard title="Production Security" href="/guides/security" description="Hardening Postgres, JWT, DDoS limits, MCP, and embeddings" />
-  <LinkCard title="Quick Start" href="/quickstart" description="Get running in 5 minutes" />
-  <LinkCard title="Installation" href="/installation" description="Cargo, Nix, and the CLI reference" />
-  <LinkCard title="REST API Guide" href="/guides/rest-api" description="The full query DSL reference" />
-  <LinkCard title="MCP Guide" href="/guides/mcp" description="Using pgvis with LLM agents" />
-  <LinkCard title="Configuration" href="/reference/configuration" description="All settings and environment variables" />
-  <LinkCard title="Architecture" href="/reference/architecture" description="Crates, pipeline, executor and replicas" />
+  <LinkCard title="Run the quick start" href="/quickstart/" description="Create a two-row catalog and read your first title over HTTP." />
+  <LinkCard title="Install pgvis" href="/installation/" description="Build with Cargo or Nix and check the CLI options." />
 </CardGrid>
+
+## Choose an interface
+
+<FeatureDirectory group="interfaces" />
+
+## Choose a backend
+
+| Capability | PostgreSQL | SQLite |
+| --- | --- | --- |
+| Tables, views, REST queries, table tools, OpenAPI | Supported | Supported |
+| Schema in the default URL layout | `/api/public/books` or another exposed schema | `/api/main/books` with `--schema main` |
+| REST response cache | Primary-key lookups and optional collection reads | Same cache rules |
+| Stored function calls | REST RPC and MCP function tools | Unavailable |
+| Database roles and row-level security | Applied inside each request transaction | No database role system |
+| Event delivery and read replicas | Opt-in LISTEN/NOTIFY and replica routing | Unavailable |
+
+The [architecture reference](/reference/architecture/) traces a request through the shared parser, planner, SQL renderer, and backend.
+
+## Explore the features
+
+<FeatureDirectory group="features" />
+
+## Deployment questions
+
+### Which queries can use a PostgreSQL read replica?
+
+pgvis can send eligible table reads and stable or immutable function calls to a healthy standby. Writes and reads of tables with row-level security use the primary. The [replica routing rules](/reference/configuration/#how-replica-routing-works) cover views, embeds, and pre-request hooks.
+
+### Who promotes the standby if the primary fails?
+
+Your PostgreSQL HA system promotes the standby. pgvis can reconnect through a writer endpoint that follows the primary or a multi-host DSN with `target_session_attrs=read-write`. See [how pgvis follows a promoted primary](/guides/replicas/#follow-a-promoted-primary).
+
+### Can pgvis cache a lookup on a composite primary key?
+
+Yes. With REST response caching enabled, use a direct equality filter on every key column for an eligible table read. Supplying only part of the key makes it a collection read, which requires `cache_lists = true`. The [cache walkthrough](/guides/caching/) shows how to verify a hit.

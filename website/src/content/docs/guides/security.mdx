@@ -5,7 +5,7 @@ description: Securing PostgreSQL, JWT authentication, DDoS limits, MCP, Pub/Sub,
 
 pgvis exposes your database schema directly over HTTP and MCP. By design, **your database roles, privileges, and Row-Level Security (RLS) policies are the primary security boundary**, while pgvis enforces authentication, safe SQL rendering, role isolation, and resource bounds in front of it.
 
-A misconfigured database role or missing RLS policy can expose every table in an exposed schema. Follow this checklist before exposing pgvis to untrusted users or AI agents.
+Start with a dedicated login role and narrow grants. After configuring access, test the same query as two request roles and verify which rows each can see. SQLite has no database roles or RLS.
 
 ## 1. PostgreSQL Role & Schema Isolation
 
@@ -82,7 +82,7 @@ GRANT EXECUTE ON FUNCTION api.search_items(text) TO authenticated;
   - `jwt_require_exp = true` (default) rejects tokens without an `exp` claim.
   - Set `jwt_aud` and `jwt_iss` whenever your identity provider issues tokens for multiple services.
 - **Restrict allowed roles:** Set `allowed_roles` to the exact list of database roles a JWT may assume (e.g., `["authenticated", "support_readonly"]`). Even if a token is minted with `role = "postgres"` or an internal role, pgvis rejects it with `403`. pgvis also unconditionally rejects `role = "none"` (case-insensitive) and whitespace/control characters so no token can reset back to `session_user`.
-- **Fail closed on malformed headers:** Any request carrying a malformed `Authorization` header (e.g. `Basic ...`, empty `Bearer `) receives `401` and never silently falls back to `anon_role`.
+- **Fail closed on malformed headers:** With JWT verification enabled, a request carrying a malformed `Authorization` header (e.g. `Basic ...`, empty `Bearer `) receives `401` and never silently falls back to `anon_role`.
 - **Strict config validation:** Both TOML config files and `PGVIS_*` environment variables fail fast at startup on unknown or mistyped keys (e.g. `PGVIS_JWT_SECRETT` or `PGVIS_PUBSUB_AUTHORIZE_FUNCTION` missing `__`).
 
 ```toml

@@ -1,122 +1,18 @@
 ---
+import SiteIcon from "../components/SiteIcon.astro";
 import Layout from "../layouts/Landing.astro";
-
-// Phase-based milestones. The project is pre-release — no tags or release
-// notes published yet — so we deliberately avoid version numbers here.
-// Source of truth for shipped vs in-progress: the crate code and README.
 const milestones = [
-  {
-    phase: "Today",
-    status: "shipped",
-    title: "REST, OpenAPI, MCP (stdio &amp; Streamable HTTP), Pub/Sub",
-    body: "Working from `main`: REST + OpenAPI on Postgres 17/18 and SQLite, MCP tools over stdio and JWT-authenticated Streamable HTTP, LISTEN/NOTIFY SSE pub/sub, lag-aware read replicas, in-memory HMAC-SHA256 data cache, and the `pgvis-lib` `Builder` facade.",
-  },
-  {
-    phase: "Hardening",
-    status: "shipped",
-    title: "Production security &amp; DDoS hardening",
-    body: "Fail-closed `Builder` and CLI auth, strict TOML and `PGVIS_*` env validation, `allowed_roles`/`jwt_iss`/`jwt_require_exp`, MCP Origin/Host/session caps, SQLite statement timeouts, bounded caches and concurrency limits.",
-  },
-  {
-    phase: "Next",
-    status: "planned",
-    title: "Per-role OpenAPI &amp; Prometheus observability",
-    body: "Role-filtered OpenAPI (`FollowPrivileges`), deep `/pgvis/ready` readiness probes, and native Prometheus metrics emission.",
-  },
-  {
-    phase: "1.0",
-    status: "planned",
-    title: "Stable embed API &amp; first tagged release",
-    body: "Lock the `pgvis-lib` Builder and core surface so downstream Rust apps can depend on it without churn. First git tag and published release notes will land here.",
-  },
+  { status: "Available", title: "Database interfaces", detail: "PostgreSQL and SQLite serve table data through REST and MCP. The CLI can export an OpenAPI 3.0 document or the introspected schema.", href: "/introduction/", link: "Explore the interfaces" },
+  { status: "Available", title: "PostgreSQL operations", detail: "Use role switching and row-level security, reload schemas after migrations, route eligible reads to replicas, and publish or subscribe to LISTEN/NOTIFY channels.", href: "/reference/configuration/", link: "Configure a deployment" },
+  { status: "Planned", title: "Privilege-aware discovery and observability", detail: "Per-role OpenAPI documents, Prometheus metrics and deep readiness checks are planned. Today the server provides a liveness endpoint and opt-in cache and pool diagnostics.", href: "/guides/security/#8-diagnostics--error-responses", link: "See current diagnostics" },
+  { status: "Planned", title: "Stable Rust embedding API", detail: "The Builder already assembles a router or MCP server. A stable, versioned library API is a future milestone.", href: "/guides/embedding/", link: "Use the current Builder" },
 ];
-
-const statusLabels: Record<string, string> = {
-  shipped: "Shipped",
-  "in-progress": "In progress",
-  planned: "Planned",
-};
 ---
-
-<Layout
-  title="Vision &amp; Roadmap — pgvis"
-  description="Where pgvis is going: production security, per-role OpenAPI, observability, and a stable embed API — open source under Apache-2.0 OR MIT."
->
-  <main>
-    <section class="hero">
-      <div class="container">
-        <span class="eyebrow">The bigger picture</span>
-        <h1>
-          Where pgvis is going —
-          <span class="gradient-text">openly, one milestone at a time</span>
-        </h1>
-        <p class="subtitle">
-          pgvis is an I/O-free Rust engine that turns Postgres and SQLite into MCP, REST, and OpenAPI.
-          The roadmap below is concrete and code-driven — built in the open, dual-licensed under
-          Apache-2.0 OR MIT.
-        </p>
-        <div class="cta-group">
-          <a href="https://github.com/pgvis/pgvis" class="btn btn-primary" rel="noopener">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.55v-1.93c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.51-1.47.11-3.07 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.21-1.49 3.18-1.18 3.18-1.18.62 1.6.23 2.78.11 3.07.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5z" />
-            </svg>
-            Track the work on GitHub
-          </a>
-          <a href="/introduction" class="btn btn-secondary">Read the docs</a>
-        </div>
-      </div>
-    </section>
-
-    <section class="vision-roadmap-section">
-      <div class="container">
-        <div class="section-header">
-          <span class="eyebrow">Roadmap</span>
-          <h2>Milestones to 1.0</h2>
-          <p class="section-sub">
-            pgvis is in beta — no git tags or release notes have been cut yet, so what's "shipped" below means
-            "lives on <code>main</code> and is exercised by the test suite." Each row is a concrete piece of work, not a
-            marketing line.
-          </p>
-        </div>
-        <ol class="vision-roadmap">
-          {milestones.map((m) => (
-            <li class={`vision-milestone status-${m.status}`}>
-              <div class="vision-milestone-head">
-                <span class="vision-milestone-version" set:html={m.phase} />
-                <span class={`vision-milestone-status status-${m.status}`}>
-                  {statusLabels[m.status]}
-                </span>
-              </div>
-              <h3 set:html={m.title} />
-              <p set:html={m.body.replace(/`([^`]+)`/g, "<code>$1</code>")} />
-            </li>
-          ))}
-        </ol>
-        <p class="vision-source">
-          Source: <a href="https://github.com/pgvis/pgvis" rel="noopener">commits on <code>main</code></a>
-        </p>
-      </div>
-    </section>
-
-    <section class="cta-bottom">
-      <div class="container">
-        <h2>Want to shape what 1.0 looks like?</h2>
-        <p>
-          Issues, design feedback, and PRs all land on GitHub. The early roadmap moves fastest
-          when the people using pgvis are the ones telling us where it's tight.
-        </p>
-        <div class="cta-group">
-          <a href="https://github.com/pgvis/pgvis/issues" class="btn btn-primary" rel="noopener">
-            Open an issue
-          </a>
-          <a href="https://github.com/pgvis/pgvis" class="btn btn-secondary" rel="noopener">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.55v-1.93c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.51-1.47.11-3.07 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.21-1.49 3.18-1.18 3.18-1.18.62 1.6.23 2.78.11 3.07.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.8.55C20.21 21.39 23.5 17.08 23.5 12 23.5 5.65 18.35.5 12 .5z" />
-            </svg>
-            Star on GitHub
-          </a>
-        </div>
-      </div>
-    </section>
+<Layout title="Roadmap — pgvis" description="Implemented pgvis features and planned work on discovery, observability, and the Rust library.">
+  <main id="content" class="container">
+    <header class="page-head"><h1>Project roadmap</h1><p>What you can build with pgvis today and what the project is working toward.</p></header>
+    <div class="rows">
+      {milestones.map((m) => <section class="row"><div class="kicker"><SiteIcon name={m.status === "Available" ? "approve-check-circle" : "clock"} size="1rem" />{m.status}</div><div><h2>{m.title}</h2><p>{m.detail}</p><a class="text-link" href={m.href}>{m.link}</a></div></section>)}
+    </div>
   </main>
 </Layout>

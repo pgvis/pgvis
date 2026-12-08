@@ -57,9 +57,6 @@ These were previously listed as future work but are now fully operational:
 - **Config layering `[Closed]`** — `load_config` in
   [main.rs](../crates/pgvis-server/src/main.rs) uses figment with
   TOML file + `PGVIS_*` env vars + CLI flag overrides.
-- **Data cache `[Closed]`** — Table-scoped generation-based invalidation; keys
-  hashed with SipHash under a random per-process key. See
-  [09-data-cache.md](09-data-cache.md).
 - **Function overload resolution `[Closed]`** — `resolve_overload` in
   [plan/planner.rs](../crates/pgvis-core/src/plan/planner.rs) picks the
   overload by argument names (`PGRST202` none, `PGRST203` ambiguous).

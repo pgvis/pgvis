@@ -1,87 +1,31 @@
-# pgvis Website
+# pgvis website
 
-The [pgvis.io](https://pgvis.io) website — landing page, documentation, guides, and blog.
+The pgvis product site and documentation share an Astro static build. Starlight supplies the documentation sidebar, search, theme switcher, and code examples.
 
-Built with [Astro](https://astro.build/) and [Starlight](https://starlight.astro.build/).
+## Run locally
 
-## Development
+From the repository root:
 
-```bash
+```sh
 cd website
-
-# Install dependencies
-npm install
-
-# Start dev server
-npm run dev
-
-# Build for production
-npm run build
-
-# Preview production build
-npm run preview
+nix develop .. -c npm ci
+nix develop .. -c npm run dev
 ```
 
-## Structure
+Use `nix develop .. -c npm run build` for the production build and `nix develop .. -c npm run preview` to inspect it. Pagefind builds the documentation search index during the production build.
 
-```
-website/
-├── astro.config.mjs           # Astro + Starlight configuration
-├── src/
-│   ├── content.config.ts      # Content collection schemas
-│   ├── content/
-│   │   ├── docs/              # Documentation (Starlight)
-│   │   │   ├── introduction.mdx
-│   │   │   ├── quickstart.mdx
-│   │   │   ├── installation.mdx
-│   │   │   ├── guides/        # How-to guides
-│   │   │   └── reference/     # API/config reference
-│   │   └── blog/              # Blog posts
-│   ├── pages/                 # Custom pages (landing, blog index)
-│   ├── layouts/               # Page layouts
-│   ├── components/            # Reusable UI components
-│   ├── styles/                # Global styles
-│   └── assets/                # Logos, images
-└── public/                    # Static files served as-is
-```
+## Edit the site
 
-## Adding Content
+| Content | Location |
+| --- | --- |
+| Home, roadmap, brand assets, blog pages | `src/pages/` |
+| Shared product navigation and footer | `src/layouts/Landing.astro` |
+| Product and article styles | `public/styles/` |
+| Documentation articles and code examples | `src/content/docs/` |
+| Documentation navigation and appearance | `astro.config.mjs`, `src/styles/custom.css`, `src/components/` |
+| Blog posts | `src/content/blog/` |
+| Downloadable assets and response headers | `public/` |
 
-### New Documentation Page
+Give each MDX file a frontmatter title and description. The layout supplies the page heading, so start sections at heading level two. Add documentation to the appropriate sidebar group in `astro.config.mjs`. Blog posts also require a date and author. Draft posts are excluded from published routes.
 
-Create a `.mdx` file in `src/content/docs/`:
-
-```mdx
----
-title: Your Page Title
-description: A brief description.
----
-
-# Your Content Here
-```
-
-Then add it to the sidebar in `astro.config.mjs`.
-
-### New Blog Post
-
-Create a `.mdx` file in `src/content/blog/`:
-
-```mdx
----
-title: "Your Post Title"
-description: "A brief description."
-date: 2025-01-15
-author: "Your Name"
-tags: ["tag1", "tag2"]
----
-
-# Your Blog Post
-```
-
-### New Guide
-
-Create a `.mdx` file in `src/content/docs/guides/`. Guides are auto-generated in the sidebar via the `autogenerate` config.
-
-## Deployment
-
-Deployed to Cloudflare Workers / Pages via Wrangler (`npm run build && wrangler deploy`). See `wrangler.toml` for domain routing configuration and `public/_headers` for security headers (CSP, HSTS/nosniff/frame-ancestors).
+The CLI and Rust crates define supported features. Check examples against those entry points, including backend, schema name, and authentication settings. Cloudflare serves `dist/` using the routes in `wrangler.toml`.

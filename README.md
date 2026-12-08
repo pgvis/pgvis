@@ -14,30 +14,15 @@ engine.**
 
 ## What it is
 
-Point pgvis at a database. It introspects the schema at startup (and again on
-`NOTIFY pgrst` or `SIGUSR1`) and serves that schema **three ways from a single
-pipeline** — one query parser, one planner, one SQL builder:
+pgvis introspects PostgreSQL or SQLite and exposes the selected schema through three interfaces.
 
-- **MCP** — every table and function becomes a typed [Model Context
-  Protocol](https://modelcontextprotocol.io) tool an LLM agent can call. No
-  glue code, no hand-written tool schemas.
-- **REST** — a PostgREST-compatible HTTP API: the same query DSL, the same
-  `Prefer` semantics, the same `PGRST*` error codes, so existing PostgREST
-  clients work unchanged.
-- **OpenAPI** — an OpenAPI 3.0 document generated from the same introspected
-  schema.
+- **REST** supports PostgREST-style selection, filters, embedding, mutations, preferences, and error responses.
+- **MCP** exposes typed table tools, PostgreSQL function tools, and discovery resources over stdio or Streamable HTTP.
+- **OpenAPI** describes the exposed paths and operations in an OpenAPI 3.0.3 document.
 
-Because all three surfaces lower into the same `ApiRequest` → plan → SQL
-pipeline, their behavior never diverges. The core engine
-([`pgvis-core`](crates/pgvis-core)) does **no I/O** — database drivers
-implement a single `Backend` trait — which is what makes pgvis embeddable as a
-library and backend-agnostic by design (Postgres and SQLite ship today, from
-the same core).
+REST and MCP share the query planner and SQL renderer. OpenAPI reads the same schema cache. The Rust library can assemble these interfaces inside an existing axum service.
 
-How it differs from PostgREST: an I/O-free backend-agnostic core, a
-first-class MCP surface for LLM agents, an embeddable Rust library (not just a
-server), and schema-in-URL routing (`/api/{schema}/{table}`) with a
-PostgREST-compatible flat mode for drop-in replacement.
+See the [documentation](https://pgvis.io/introduction/), [runnable quick start](website/src/content/docs/quickstart.mdx), and [backend comparison](website/src/content/docs/introduction.mdx).
 
 ## Quick start
 
@@ -108,7 +93,7 @@ matching the REST surface's PostgREST-compatible shape.
 Tools are generated per table/function — e.g. `public-list_users`,
 `public-create_users`, `public-update_users`, `public-delete_users`,
 `public-call_search_items` (schema-prefixed with `-` by default to satisfy MCP's
-`[a-zA-Z0-9_-]` pattern; unprefixed when `routing.schema_in_path = false`) — and
+`[a-zA-Z0-9_-]` pattern; unprefixed for the default schema in flat routing mode) — and
 discovery resources (`pgvis://schemas`, `pgvis://{schema}/schema`,
 `pgvis://{schema}/{table}/columns`) describe the available surface. Over
 Streamable HTTP (`/mcp`), Bearer JWTs are verified before session creation and
@@ -217,24 +202,12 @@ config keys map directly — see the table in that file). Most-used fields:
 > for deployment recommendations.
 
 Replica routing supports static DSNs and opt-in discovery of direct physical
-streaming standbys. See the [configuration reference](website/src/content/docs/reference/configuration.mdx)
+streaming standbys. The [replicas and failover guide](website/src/content/docs/guides/replicas.mdx)
+covers read routing and reconnection after promotion. The
+[response cache guide](website/src/content/docs/guides/caching.mdx) walks through a
+primary-key lookup and shows how to verify a cache hit. See the [configuration reference](website/src/content/docs/reference/configuration.mdx)
 for trusted networks/TLS, metadata privileges, bounded pool retirement and
 consistency limits.
-
-## Advantages
-
-- **Database → LLM tools with zero glue.** Every table and function becomes a
-  typed MCP tool automatically — keep the schema as the contract.
-- **One engine, three surfaces.** REST, OpenAPI, and MCP share the same
-  parser, planner, and SQL builder, so behavior can't drift between them.
-- **PostgREST-compatible.** Same query DSL, `Prefer` semantics, and `PGRST*`
-  error codes — existing PostgREST clients work unchanged.
-- **Backend-agnostic, I/O-free core.** A single `Backend` trait; Postgres
-  and SQLite share the core (dialect capability flags drive feature gating).
-- **A library, not just a server.** Add a database API to any Rust app with
-  the `pgvis-lib` `Builder`.
-- **Safe by construction.** Parameterized SQL, JWT auth, role switching / RLS,
-  statement timeouts, and hot schema reload.
 
 ## Architecture
 
@@ -269,7 +242,7 @@ The authoritative architecture reference lives in **[arch/](arch/README.md)**:
 
 | Milestone | Scope |
 |---|---|
-| **0.1** *(shipped)* | REST + OpenAPI + MCP (stdio & Streamable HTTP) on Postgres 17/18 & SQLite; JWT auth + RLS across REST/Pub/Sub/MCP; in-memory data cache; lag-aware read replicas & standby discovery; `LISTEN`/`NOTIFY` Pub/Sub |
+| **0.1** | REST, OpenAPI and MCP on PostgreSQL and SQLite. PostgreSQL adds row-level policies, read replicas, standby discovery, and LISTEN/NOTIFY Pub/Sub. |
 | **0.2** *(current)* | Security & production hardening: fail-closed `Builder`, strict env/TOML validation, DDoS bounds, HMAC-SHA256 cache keying, MCP Origin/Host/session hardening |
 | **0.3** | Per-role OpenAPI (`FollowPrivileges`), Prometheus metrics & readiness probes |
 | **1.0** | Stable semver-pinned `pgvis-lib` embed API & first tagged release |
