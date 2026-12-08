@@ -137,7 +137,7 @@ tbl_pk_cols AS (
     -- before PG18, where pg_constraint has no conperiod column.
     AND NOT COALESCE((to_jsonb(c)->>'conperiod')::bool, false)
     AND r.relkind IN ('r', 'p')
-    AND r.relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
+    AND r.relnamespace = ANY($1::regnamespace[])
     AND NOT pg_is_other_temp_schema(r.relnamespace)
     AND NOT a.attisdropped
   GROUP BY r.oid

@@ -216,7 +216,15 @@ fn render_mutation_where(
         return wc; // not limited: the plain filter
     };
     let id = ctx.dialect.row_identifier;
-    let mut sub = format!("SELECT {id} FROM {table_ref}");
+    // On PostgreSQL, `ctid` is only unique within a single partition; include
+    // `tableoid` so limited UPDATE/DELETE on a partitioned table never hits
+    // matching `ctid` rows in other partitions.
+    let (select_id, match_id) = if id == "ctid" {
+        ("tableoid, ctid", "(tableoid, ctid)")
+    } else {
+        (id, id)
+    };
+    let mut sub = format!("SELECT {select_id} FROM {table_ref}");
     if let Some(wc) = wc {
         sub.push_str(" WHERE ");
         sub.push_str(&wc);
@@ -227,7 +235,7 @@ fn render_mutation_where(
     }
     sub.push(' ');
     sub.push_str(&limit_offset);
-    Some(format!("{id} IN ({sub})"))
+    Some(format!("{match_id} IN ({sub})"))
 }
 
 // ---------------------------------------------------------------------------
@@ -397,5 +405,18 @@ mod tests {
         assert!(sql.contains("WHERE"));
         assert!(sql.contains("\"users\".\"id\" = $1"));
         assert!(sql.contains("RETURNING *"));
+    }
+
+    #[test]
+    fn test_limited_delete_uses_tableoid_ctid_on_postgres() {
+        let mut plan = make_insert_plan();
+        plan.mutation = MutationType::Delete;
+        plan.range.limit = Some(10);
+        let mut ctx = RenderContext::new(&POSTGRES);
+        let sql = render_mutate(&plan, &mut ctx).unwrap();
+        assert!(
+            sql.contains("(tableoid, ctid) IN (SELECT tableoid, ctid FROM"),
+            "{sql}"
+        );
     }
 }

@@ -147,6 +147,18 @@ impl AppState {
         args: serde_json::Value,
         caller: &CallerIdentity,
     ) -> Result<QueryResult, Error> {
+        self.call_rpc_inner(schema, function, args, caller, false)
+            .await
+    }
+
+    async fn call_rpc_inner(
+        &self,
+        schema: &str,
+        function: &str,
+        args: serde_json::Value,
+        caller: &CallerIdentity,
+        raw_body: bool,
+    ) -> Result<QueryResult, Error> {
         let cache = self.cache.load();
 
         // Build the adapter-agnostic request for an RPC POST call. Mirrors the
@@ -189,7 +201,7 @@ impl AppState {
             tx_end: None,
             is_mutation: plan_writes(&plan),
             require_primary: !pgvis_core::plan::replica_read_eligible(&plan, &cache),
-            raw_body: false,
+            raw_body,
             max_affected: None,
             single_row: false,
         };
@@ -233,7 +245,38 @@ impl AppState {
         args: serde_json::Value,
         caller: &CallerIdentity,
     ) -> Result<T, Error> {
-        let result = self.call_rpc(schema, function, args, caller).await?;
+        let result = self
+            .call_rpc_inner(schema, function, args, caller, true)
+            .await?;
+        if let Some(raw) = result.raw_body {
+            if raw
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|&b| b == b'[')
+            {
+                #[derive(serde::Deserialize)]
+                struct ScalarRow<T> {
+                    result: T,
+                }
+                let mut rows: Vec<ScalarRow<T>> = serde_json::from_slice(&raw).map_err(|e| {
+                    Error::Internal(format!("rpc {schema}.{function} deserialize: {e}"))
+                })?;
+                if rows.is_empty() {
+                    return Err(Error::Internal(format!(
+                        "rpc {schema}.{function} returned no scalar value"
+                    )));
+                }
+                return Ok(rows.swap_remove(0).result);
+            }
+            let body: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+                Error::Internal(format!("rpc {schema}.{function} deserialize: {e}"))
+            })?;
+            let value = unwrap_scalar_body(body).ok_or_else(|| {
+                Error::Internal(format!("rpc {schema}.{function} returned no scalar value"))
+            })?;
+            return serde_json::from_value(value)
+                .map_err(|e| Error::Internal(format!("rpc {schema}.{function} deserialize: {e}")));
+        }
         let value = unwrap_scalar_body(result.body).ok_or_else(|| {
             Error::Internal(format!("rpc {schema}.{function} returned no scalar value"))
         })?;
@@ -250,7 +293,38 @@ impl AppState {
         args: serde_json::Value,
         caller: &CallerIdentity,
     ) -> Result<Option<T>, Error> {
-        let result = self.call_rpc(schema, function, args, caller).await?;
+        let result = self
+            .call_rpc_inner(schema, function, args, caller, true)
+            .await?;
+        if let Some(raw) = result.raw_body {
+            if raw
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|&b| b == b'[')
+            {
+                fn none<T>() -> Option<T> {
+                    None
+                }
+                #[derive(serde::Deserialize)]
+                struct ScalarRowOpt<T> {
+                    #[serde(default = "none")]
+                    result: Option<T>,
+                }
+                let rows: Vec<ScalarRowOpt<T>> = serde_json::from_slice(&raw).map_err(|e| {
+                    Error::Internal(format!("rpc {schema}.{function} deserialize: {e}"))
+                })?;
+                return Ok(rows.into_iter().next().and_then(|r| r.result));
+            }
+            let body: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+                Error::Internal(format!("rpc {schema}.{function} deserialize: {e}"))
+            })?;
+            let Some(value) = unwrap_scalar_body(body).filter(|value| !value.is_null()) else {
+                return Ok(None);
+            };
+            return serde_json::from_value(value)
+                .map(Some)
+                .map_err(|e| Error::Internal(format!("rpc {schema}.{function} deserialize: {e}")));
+        }
         let Some(value) = unwrap_scalar_body(result.body).filter(|value| !value.is_null()) else {
             return Ok(None);
         };
@@ -268,7 +342,14 @@ impl AppState {
         args: serde_json::Value,
         caller: &CallerIdentity,
     ) -> Result<Vec<T>, Error> {
-        let result = self.call_rpc(schema, function, args, caller).await?;
+        let result = self
+            .call_rpc_inner(schema, function, args, caller, true)
+            .await?;
+        if let Some(raw) = result.raw_body {
+            return serde_json::from_slice(&raw).map_err(|e| {
+                Error::Internal(format!("rpc {schema}.{function} rows deserialize: {e}"))
+            });
+        }
         serde_json::from_value(result.body)
             .map_err(|e| Error::Internal(format!("rpc {schema}.{function} rows deserialize: {e}")))
     }
@@ -288,19 +369,41 @@ impl AppState {
         params: &HashMap<String, String>,
         caller: &CallerIdentity,
     ) -> Result<QueryResult, Error> {
+        self.call_read_inner(schema, table, params, caller, false)
+            .await
+    }
+
+    async fn call_read_inner(
+        &self,
+        schema: &str,
+        table: &str,
+        params: &HashMap<String, String>,
+        caller: &CallerIdentity,
+        raw_body: bool,
+    ) -> Result<QueryResult, Error> {
         let cache = self.cache.load();
         let params = &QueryParams::from(params);
 
-        let select = params
-            .get("select")
-            .and_then(|s| query_params::parse_select(s).ok())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec![SelectItem::Star]);
+        let select = match params.get("select") {
+            Some(s) => {
+                let parsed = query_params::parse_select(s)
+                    .map_err(|e| Error::invalid_select(e.to_string()))?;
+                if parsed.is_empty() {
+                    vec![SelectItem::Star]
+                } else {
+                    parsed
+                }
+            }
+            None => vec![SelectItem::Star],
+        };
 
-        let order = params
-            .get("order")
-            .and_then(|s| query_params::parse_order(s).ok())
-            .map(|items| {
+        let order = match params.get("order") {
+            Some(s) => {
+                let items = query_params::parse_order(s).map_err(|e| Error::Parse {
+                    message: e.to_string(),
+                    detail: None,
+                    code: pgvis_core::error::ErrorCode::InvalidOrder,
+                })?;
                 items
                     .into_iter()
                     .filter_map(|it| match it {
@@ -308,8 +411,9 @@ impl AppState {
                         OrderItem::Relation(_) => None,
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            }
+            None => Vec::new(),
+        };
 
         let api_request = ApiRequest {
             schema: schema.to_string(),
@@ -343,7 +447,7 @@ impl AppState {
             tx_end: None,
             is_mutation: false,
             require_primary: !pgvis_core::plan::replica_read_eligible(&plan, &cache),
-            raw_body: false,
+            raw_body,
             max_affected: None,
             single_row: false,
         };
@@ -360,7 +464,14 @@ impl AppState {
         params: &HashMap<String, String>,
         caller: &CallerIdentity,
     ) -> Result<Vec<T>, Error> {
-        let result = self.call_read(schema, table, params, caller).await?;
+        let result = self
+            .call_read_inner(schema, table, params, caller, true)
+            .await?;
+        if let Some(raw) = result.raw_body {
+            return serde_json::from_slice(&raw).map_err(|e| {
+                Error::Internal(format!("read {schema}.{table} rows deserialize: {e}"))
+            });
+        }
         serde_json::from_value(result.body)
             .map_err(|e| Error::Internal(format!("read {schema}.{table} rows deserialize: {e}")))
     }
@@ -669,7 +780,10 @@ async fn handle_root(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
         // Fast path: check if we already have a cached spec for this schema version.
         let cached_val = {
-            let guard = state.openapi_cache.lock().unwrap();
+            let guard = state
+                .openapi_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if std::ptr::eq(guard.0.as_ptr(), Arc::as_ptr(&cache)) {
                 guard.1.clone()
             } else {
@@ -685,7 +799,10 @@ async fn handle_root(State(state): State<AppState>, headers: HeaderMap) -> Respo
         let spec = openapi::generate_spec(&cache, &state.config);
         match serde_json::to_value(&spec) {
             Ok(val) => {
-                let mut guard = state.openapi_cache.lock().unwrap();
+                let mut guard = state
+                    .openapi_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 *guard = (Arc::downgrade(&cache), Some(val.clone()));
                 (StatusCode::OK, Json(val)).into_response()
             }
@@ -1008,7 +1125,11 @@ async fn dispatch_request(
             Some(response::MutationInfo {
                 was_insert,
                 primary_key_columns: mutate_plan.table_info.primary_key_columns.clone(),
-                table_path: Some(build_table_path(&state.config, &mutate_plan.target.name)),
+                table_path: Some(build_table_path(
+                    &state.config,
+                    &mutate_plan.target.schema,
+                    &mutate_plan.target.name,
+                )),
             })
         }
         _ => None,
@@ -1063,7 +1184,7 @@ fn unwrap_result_wrapper(body: serde_json::Value) -> serde_json::Value {
 ///
 /// Mirrors the route shapes in [`build_router`] for the non-`schema_in_path`
 /// modes. When `schema_in_path` is set the schema segment is included.
-fn build_table_path(config: &Config, table: &str) -> String {
+fn build_table_path(config: &Config, schema: &str, table: &str) -> String {
     let routing = &config.routing;
     let prefix = routing.normalized_prefix();
     let base = if prefix.is_empty() {
@@ -1072,7 +1193,7 @@ fn build_table_path(config: &Config, table: &str) -> String {
         format!("/{prefix}")
     };
     if routing.schema_in_path {
-        format!("{base}/{}/{table}", routing.default_schema)
+        format!("{base}/{schema}/{table}")
     } else {
         format!("{base}/{table}")
     }
@@ -1845,5 +1966,98 @@ mod tests {
         // In-process embedders (no jwt_secret) do their own auth; unchanged.
         let auth = verify_jwt(&HeaderMap::new(), &Config::default()).unwrap();
         assert_eq!(auth.role, None);
+    }
+
+    #[tokio::test]
+    async fn call_read_rejects_malformed_select_and_order_and_decodes_raw_body() {
+        use pgvis_core::cache::{Column, QualifiedIdentifier, Table};
+        let backend = Arc::new(ResponseBackend {
+            result: QueryResult {
+                body: serde_json::Value::Null,
+                total_count: None,
+                page_total: Some(1),
+                response_status: None,
+                response_headers: None,
+                was_insert: None,
+                raw_body: Some(bytes::Bytes::from_static(br#"[{"id":7}]"#)),
+            },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut schema = SchemaCache::default();
+        let ident = QualifiedIdentifier::new("public", "items");
+        let mut columns = indexmap::IndexMap::new();
+        columns.insert(
+            "id".into(),
+            Column {
+                name: "id".into(),
+                description: None,
+                nullable: false,
+                is_generated: false,
+                updatable: true,
+                typ: "integer".into(),
+                nominal_type: None,
+                max_len: None,
+                default: None,
+                enum_values: vec![],
+                is_pk: true,
+                is_fk: false,
+                ordinal: 1,
+            },
+        );
+        schema.tables.insert(
+            ident.clone(),
+            Table {
+                ident,
+                description: None,
+                is_view: false,
+                replica_readable: true,
+                insertable: true,
+                updatable: true,
+                deletable: true,
+                pk_cols: vec!["id".into()],
+                unique_constraints: vec![],
+                columns,
+            },
+        );
+        let state = AppState::new(
+            Arc::new(ArcSwap::new(Arc::new(schema))),
+            Arc::new(Config::default()),
+            Arc::new(pgvis_core::POSTGRES.clone()),
+            backend,
+        );
+
+        let bad_select = HashMap::from([("select".into(), "id(".into())]);
+        assert!(
+            state
+                .call_read("public", "items", &bad_select, &CallerIdentity::anonymous())
+                .await
+                .is_err()
+        );
+        let bad_order = HashMap::from([("order".into(), "id.sideways".into())]);
+        assert!(
+            state
+                .call_read("public", "items", &bad_order, &CallerIdentity::anonymous())
+                .await
+                .is_err()
+        );
+
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Item {
+            id: i32,
+        }
+        let rows: Vec<Item> = state
+            .call_read_rows("public", "items", &HashMap::new(), &CallerIdentity::anonymous())
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![Item { id: 7 }]);
+    }
+
+    #[test]
+    fn build_table_path_uses_target_schema() {
+        let mut cfg = Config::default();
+        cfg.routing.schema_in_path = true;
+        cfg.routing.prefix = "api".into();
+        cfg.routing.default_schema = "public".into();
+        assert_eq!(build_table_path(&cfg, "audit", "events"), "/api/audit/events");
     }
 }

@@ -304,6 +304,9 @@ fn render_logic_tree(
 ) -> String {
     match tree {
         ResolvedLogicTree::And(nodes) => {
+            if nodes.is_empty() {
+                return "TRUE".to_string();
+            }
             let parts: Vec<String> = nodes
                 .iter()
                 .map(|n| render_logic_node(n, table_alias, ctx))
@@ -311,6 +314,9 @@ fn render_logic_tree(
             format!("({})", parts.join(" AND "))
         }
         ResolvedLogicTree::Or(nodes) => {
+            if nodes.is_empty() {
+                return "FALSE".to_string();
+            }
             let parts: Vec<String> = nodes
                 .iter()
                 .map(|n| render_logic_node(n, table_alias, ctx))
@@ -384,13 +390,11 @@ pub fn render_select_list(
     table_alias: Option<&str>,
     ctx: &RenderContext<'_>,
 ) -> String {
-    if selects.is_empty() || matches!(selects.first(), Some(ResolvedSelect::Star)) {
-        return format!(
-            "{}.*",
-            table_alias
-                .map(|a| ctx.quote_ident(a))
-                .unwrap_or_else(|| "*".to_string())
-        );
+    if selects.is_empty() {
+        return match table_alias {
+            Some(a) => format!("{}.*", ctx.quote_ident(a)),
+            None => "*".to_string(),
+        };
     }
 
     let items: Vec<String> = selects
@@ -743,5 +747,41 @@ mod tests {
         };
         let sql = render_filter(&filter, None, &mut ctx);
         assert_eq!(sql, "LOWER(\"name\") LIKE LOWER(?)");
+    }
+
+    #[test]
+    fn test_render_select_list_preserves_columns_after_star_and_handles_no_alias() {
+        use crate::plan::types::ResolvedColumn;
+        let ctx = RenderContext::new(&POSTGRES);
+        assert_eq!(render_select_list(&[], None, &ctx), "*");
+        assert_eq!(render_select_list(&[ResolvedSelect::Star], None, &ctx), "*");
+
+        let selects = vec![
+            ResolvedSelect::Star,
+            ResolvedSelect::Column(ResolvedColumn {
+                name: "meta".into(),
+                alias: Some("k".into()),
+                json_path: vec![JsonOperation::DoubleArrow(JsonOperand::Key("k".into()))],
+                cast: None,
+                data_type: "jsonb".into(),
+                nullable: true,
+            }),
+        ];
+        let sql = render_select_list(&selects, Some("t"), &ctx);
+        assert!(sql.contains("\"t\".*"), "{sql}");
+        assert!(sql.contains("AS \"k\""), "{sql}");
+    }
+
+    #[test]
+    fn test_empty_logic_tree_renders_boolean_constant() {
+        let mut ctx = RenderContext::new(&POSTGRES);
+        assert_eq!(
+            render_where_clause(&[], &[ResolvedLogicTree::And(vec![])], None, &mut ctx).as_deref(),
+            Some("TRUE")
+        );
+        assert_eq!(
+            render_where_clause(&[], &[ResolvedLogicTree::Or(vec![])], None, &mut ctx).as_deref(),
+            Some("FALSE")
+        );
     }
 }

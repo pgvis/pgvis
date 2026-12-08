@@ -33,7 +33,7 @@ use super::RenderContext;
 /// )
 /// SELECT
 ///   COALESCE(json_agg(_pgvis_t), '[]') AS body,
-///   (SELECT count(*) FROM pgrst_source) AS page_total,
+///   count(*) AS page_total,
 ///   (SELECT total FROM pgrst_count) AS total_count,
 ///   ...
 /// ```
@@ -72,8 +72,10 @@ pub fn wrap_cte(
     ctx.push_sql(json_agg);
     ctx.push_sql("(_pgvis_t), '[]') AS body");
 
-    // Page total — count of rows in this page (post-LIMIT)
-    ctx.push_sql(",\n  (SELECT count(*) FROM pgrst_source) AS page_total");
+    // Page total — count of rows in this page (post-LIMIT). Using count(*) in
+    // the same aggregate scan avoids referencing `pgrst_source` twice, so
+    // Postgres does not have to materialize and scan the CTE a second time.
+    ctx.push_sql(",\n  count(*) AS page_total");
 
     // Total count (exact) — counts all matching rows regardless of pagination
     if has_exact_count {
@@ -81,8 +83,8 @@ pub fn wrap_cte(
             // Use the separate counting CTE (pre-LIMIT count)
             ctx.push_sql(",\n  (SELECT total FROM pgrst_count) AS total_count");
         } else {
-            // Fallback: count from pgrst_source (e.g. for mutations without pagination)
-            ctx.push_sql(",\n  (SELECT count(*) FROM pgrst_source) AS total_count");
+            // Fallback: count from the current aggregate scan (e.g. mutations without pagination)
+            ctx.push_sql(",\n  count(*) AS total_count");
         }
     }
 
@@ -165,8 +167,10 @@ mod tests {
         wrap_cte(inner, None, Some(&CountStrategy::Exact), &mut ctx);
 
         let sql = ctx.sql();
-        // Falls back to counting from pgrst_source
-        assert!(sql.contains("(SELECT count(*) FROM pgrst_source) AS total_count"));
+        // Falls back to counting from the single aggregate scan
+        assert!(sql.contains("count(*) AS total_count"));
         assert!(!sql.contains("pgrst_count"));
+        // pgrst_source must only be referenced once so Postgres does not double-scan it.
+        assert_eq!(sql.matches("pgrst_source").count(), 2); // definition + single FROM
     }
 }

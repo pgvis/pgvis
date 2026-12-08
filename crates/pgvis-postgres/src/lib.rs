@@ -166,7 +166,9 @@ impl Checkout {
     }
 
     /// Run one request; the connection goes back to the pool only once its
-    /// transaction has ended.
+    /// transaction has cleanly ended. If COMMIT or ROLLBACK itself fails, leave
+    /// the connection in `self.0` so `Drop` detaches and closes it rather than
+    /// recycling a session that may still hold an open transaction or role.
     pub(crate) async fn execute(
         mut self,
         ctx: &ExecContext,
@@ -175,8 +177,11 @@ impl Checkout {
         mode: execute::ReadMode,
     ) -> Result<QueryResult, Error> {
         let client = self.0.as_ref().expect("checked out");
-        let result = execute::execute_query_mode(client, ctx, sql, params, mode).await;
-        drop(self.0.take());
+        let (result, tx_ended_cleanly) =
+            execute::execute_query_mode(client, ctx, sql, params, mode).await;
+        if tx_ended_cleanly {
+            drop(self.0.take());
+        }
         result
     }
 }

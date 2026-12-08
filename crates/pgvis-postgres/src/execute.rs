@@ -103,7 +103,9 @@ pub async fn execute_query(
     sql: &str,
     params: &[Value],
 ) -> Result<QueryResult, Error> {
-    execute_query_mode(client, ctx, sql, params, ReadMode::Writer).await
+    execute_query_mode(client, ctx, sql, params, ReadMode::Writer)
+        .await
+        .0
 }
 
 #[derive(Clone, Copy)]
@@ -113,13 +115,15 @@ pub(crate) enum ReadMode {
     Standby,
 }
 
+/// Returns `(result, tx_ended_cleanly)`. Callers must discard the connection
+/// from the pool whenever `tx_ended_cleanly` is `false`.
 pub(crate) async fn execute_query_mode(
     client: &Client,
     ctx: &ExecContext,
     sql: &str,
     params: &[Value],
     mode: ReadMode,
-) -> Result<QueryResult, Error> {
+) -> (Result<QueryResult, Error>, bool) {
     let settings = collect_guc_settings(ctx);
     let setup_sql = set_config_sql(settings.len());
     let setup_params: Vec<(&(dyn ToSql + Sync), Type)> = settings
@@ -182,19 +186,22 @@ pub(crate) async fn execute_query_mode(
 
     // On error, or when the caller asked for `Prefer: tx=rollback`, roll back.
     let rollback = result.is_err() || matches!(ctx.tx_end, Some(TxEnd::Rollback));
+    let mut tx_ended_cleanly = true;
     if rollback {
         if let Err(e) = client.batch_execute("ROLLBACK").await {
             // The result already carries the real error (or the caller asked
-            // for rollback); the connection is discarded if it's broken.
+            // for rollback); mark dirty so Checkout::drop detaches and closes it.
             tracing::error!(error = %e, command = "ROLLBACK", "transaction end failed");
+            tx_ended_cleanly = false;
         }
     } else if let Err(e) = client.batch_execute("COMMIT").await {
         tracing::error!(error = %e, command = "COMMIT", "transaction end failed");
-        return Err(execution_error("COMMIT failed", &e));
+        return (Err(execution_error("COMMIT failed", &e)), false);
     }
 
     // Decode only now, with the transaction (and its locks) already released.
-    extract_cte_result(&result?, ctx.raw_body)
+    let decoded = result.and_then(|rows| extract_cte_result(&rows, ctx.raw_body));
+    (decoded, tx_ended_cleanly)
 }
 
 /// `SELECT set_config($1, $2, true), set_config($3, $4, true), …` for `n`

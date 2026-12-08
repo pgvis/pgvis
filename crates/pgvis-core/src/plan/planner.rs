@@ -251,10 +251,23 @@ fn plan_mutate(
                 None => None,
             };
             let on_conflict = match (&request.on_conflict, conflict_resolution) {
-                (Some(col), resolution) => Some(ResolvedConflict {
-                    columns: col.split(',').map(|s| s.trim().to_string()).collect(),
-                    resolution: resolution.unwrap_or(ConflictResolution::MergeDuplicates),
-                }),
+                (Some(col), resolution) => {
+                    let cols: Vec<String> = col
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if cols.is_empty() {
+                        return Err(Error::invalid_filter("on_conflict requires at least one column"));
+                    }
+                    for c in &cols {
+                        resolve::resolve_column(table, c)?;
+                    }
+                    Some(ResolvedConflict {
+                        columns: cols,
+                        resolution: resolution.unwrap_or(ConflictResolution::MergeDuplicates),
+                    })
+                }
                 (None, Some(resolution)) if !table_info.primary_key_columns.is_empty() => {
                     Some(ResolvedConflict {
                         columns: table_info.primary_key_columns.clone(),

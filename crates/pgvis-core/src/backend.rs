@@ -162,7 +162,7 @@ impl ExecContext {
     /// violation rolls the writes back instead of reporting after the fact.
     pub fn check_affected(&self, rows: i64) -> Result<(), Error> {
         if let Some(max) = self.max_affected {
-            if rows > max as i64 {
+            if u64::try_from(rows).is_ok_and(|n| n > max) {
                 return Err(Error::Plan {
                     message: format!(
                         "Query result exceeds max-affected preference constraint ({rows} > {max})"
@@ -478,4 +478,26 @@ pub struct PoolMetrics {
     pub query_duration_us: u64,
     pub adaptive_increases: u64,
     pub adaptive_decreases: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_affected_does_not_wrap_large_max_affected() {
+        let ctx = ExecContext {
+            max_affected: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert!(ctx.check_affected(0).is_ok());
+        assert!(ctx.check_affected(100).is_ok());
+
+        let tight = ExecContext {
+            max_affected: Some(5),
+            ..Default::default()
+        };
+        assert!(tight.check_affected(5).is_ok());
+        assert!(tight.check_affected(6).is_err());
+    }
 }

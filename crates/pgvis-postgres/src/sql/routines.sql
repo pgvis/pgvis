@@ -62,7 +62,9 @@ arguments AS (
     FROM pg_proc p,
          unnest(p.proargnames, COALESCE(p.proallargtypes, p.proargtypes::oid[]), p.proargmodes)
            WITH ORDINALITY AS a (name, type, mode, ord)
-    WHERE a.type IS NOT NULL
+    WHERE p.pronamespace = ANY($1::regnamespace[])
+      AND p.prokind = 'f'
+      AND a.type IS NOT NULL
       AND COALESCE(a.mode, 'i') IN ('i', 'b', 'v') -- only input arguments
   ) input_args
   GROUP BY oid

@@ -87,14 +87,21 @@ pub fn format_response(
     // The returned range is `[offset, offset + page)`; it's partial only when
     // there are rows beyond this page (`offset + page < total`). Reaching the
     // end (last/only page) stays 200. Matches PostgREST Content-Range semantics.
-    if result.page_total.is_some() && result.total_count.is_some() {
-        let page = result.page_total.unwrap_or(0) as i64;
-        let total = result.total_count.unwrap_or(0);
-        let offset = request_offset.unwrap_or(0) as i64;
-        if page > 0 && offset + page < total {
-            status = StatusCode::PARTIAL_CONTENT;
+    if let (Some(page), Some(total)) = (result.page_total, result.total_count) {
+        if let (Ok(page_u), Ok(total_u)) = (u64::try_from(page), u64::try_from(total)) {
+            let offset = request_offset.unwrap_or(0);
+            if page_u > 0 && offset.saturating_add(page_u) < total_u {
+                status = StatusCode::PARTIAL_CONTENT;
+            }
         }
     }
+
+    // Content-Type default (applied before GUC overrides so a SQL function's
+    // `response.headers` can override it, e.g. for custom media types).
+    headers.insert(
+        "content-type",
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
 
     // GUC-override status
     if let Some(override_status) = result.response_status {
@@ -103,23 +110,22 @@ pub fn format_response(
         }
     }
 
-    // GUC-override headers
+    // GUC-override headers: replace Content-Type if overridden, append other
+    // headers so multi-value headers like Set-Cookie are preserved.
     if let Some(ref guc_headers) = result.response_headers {
         for (name, value) in guc_headers {
             if let (Ok(n), Ok(v)) = (
                 HeaderName::try_from(name.as_str()),
                 HeaderValue::from_str(value),
             ) {
-                headers.insert(n, v);
+                if n == http::header::CONTENT_TYPE {
+                    headers.insert(n, v);
+                } else {
+                    headers.append(n, v);
+                }
             }
         }
     }
-
-    // Content-Type
-    headers.insert(
-        "content-type",
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
 
     // Preference-Applied
     let applied = preferences.applied_header();
@@ -253,7 +259,7 @@ fn build_content_range(result: &QueryResult, request_offset: Option<u64>) -> Str
         None => "*".to_string(),
     };
 
-    if page == 0 {
+    if page <= 0 {
         format!("*/{total}")
     } else {
         let offset = request_offset.unwrap_or(0);
@@ -373,5 +379,40 @@ mod tests {
             build_content_range(&page(5), Some(u64::MAX - 1)),
             format!("{}-{}/*", u64::MAX - 1, u64::MAX)
         );
+    }
+
+    #[test]
+    fn format_response_handles_huge_offset_and_preserves_guc_headers() {
+        let result = QueryResult {
+            body: Value::Array(vec![]),
+            total_count: Some(10),
+            page_total: Some(5),
+            response_status: None,
+            response_headers: Some(vec![
+                ("content-type".into(), "text/csv".into()),
+                ("set-cookie".into(), "a=1".into()),
+                ("set-cookie".into(), "b=2".into()),
+            ]),
+            was_insert: None,
+            raw_body: Some(bytes::Bytes::from_static(b"[]")),
+        };
+        let resp = format_response(
+            &result,
+            &RequestMethod::Get,
+            &Preferences::default(),
+            false,
+            Some(u64::MAX),
+            None,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("content-type").unwrap(), "text/csv");
+        let cookies: Vec<_> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["a=1", "b=2"]);
     }
 }

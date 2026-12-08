@@ -149,8 +149,12 @@ impl ManagedPool {
             ));
         }
         let waiting = Waiting(&self.inner, Instant::now());
-        let status = self.raw.status();
-        let demand = status.available == 0 && status.size >= status.max_size;
+        let demand = if self.inner.config.adaptive.is_some() {
+            let status = self.raw.status();
+            status.available == 0 && status.size >= status.max_size
+        } else {
+            false
+        };
         let get = async {
             tokio::select! {
                 biased;
@@ -268,6 +272,9 @@ impl ManagedPool {
     }
 
     fn feedback(&self, congested: bool, demand: bool, success: bool) {
+        if self.inner.config.adaptive.is_none() {
+            return;
+        }
         let mut adaptive = self.inner.adaptive.lock().expect("adaptive pool lock");
         if self.inner.retired.is_cancelled() {
             return;
@@ -355,18 +362,14 @@ impl Drop for Running<'_> {
         if !self.completed {
             counters.query_cancelled.fetch_add(1, Relaxed);
         }
-        let slow = self
-            .pool
-            .inner
-            .config
-            .adaptive
-            .as_ref()
-            .is_some_and(|c| elapsed > Duration::from_millis(c.target_query_time_ms));
-        self.pool.feedback(
-            slow,
-            self.pool.inner.waiting.load(Relaxed) > 0,
-            self.success,
-        );
+        if let Some(adaptive) = &self.pool.inner.config.adaptive {
+            let slow = elapsed > Duration::from_millis(adaptive.target_query_time_ms);
+            self.pool.feedback(
+                slow,
+                self.pool.inner.waiting.load(Relaxed) > 0,
+                self.success,
+            );
+        }
     }
 }
 

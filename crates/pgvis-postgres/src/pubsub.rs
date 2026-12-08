@@ -145,11 +145,12 @@ impl PubSubBackend for PgPubSub {
     fn listen(&self, channel: &str) -> BoxFuture<'_, Result<(), Error>> {
         let channel = channel.to_string();
         Box::pin(async move {
-            // Only record the channel as active once the command is enqueued, so a
-            // failed send doesn't leave a phantom entry that reconnect would re-LISTEN.
+            // Serialize active-set updates with command enqueueing so concurrent
+            // listen/unlisten or reconnect snapshots cannot diverge.
+            let mut active = self.active.lock().await;
             self.send_command(PubSubCmd::Listen(channel.clone()))
                 .await?;
-            self.active.lock().await.insert(channel);
+            active.insert(channel);
             Ok(())
         })
     }
@@ -157,7 +158,8 @@ impl PubSubBackend for PgPubSub {
     fn unlisten(&self, channel: &str) -> BoxFuture<'_, Result<(), Error>> {
         let channel = channel.to_string();
         Box::pin(async move {
-            self.active.lock().await.remove(&channel);
+            let mut active = self.active.lock().await;
+            active.remove(&channel);
             self.send_command(PubSubCmd::Unlisten(channel)).await
         })
     }
@@ -216,6 +218,7 @@ impl PubSubBackend for PgPubSub {
 impl Drop for PgPubSub {
     fn drop(&mut self) {
         self.listener.abort();
+        self.pool.retire();
     }
 }
 

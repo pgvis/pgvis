@@ -134,9 +134,17 @@ pub fn render_read_count_source(
     // --- FROM ---
     let from_clause = format!("{table_ref} AS {}", ctx.quote_ident(table_alias));
 
-    // --- WHERE --- (same filters as the paginated query)
+    // --- WHERE --- (same filters + !inner embeds as the paginated query)
     let where_clause =
         fragment::render_where_clause(&plan.filters, &plan.logic_filters, Some(table_alias), ctx);
+    let mut inner_exists = Vec::new();
+    for embed in &plan.embeds {
+        if matches!(embed.join_type, Some(JoinType::Inner)) {
+            if let Some(pred) = render_embed_exists(embed, table_alias, ctx) {
+                inner_exists.push(pred);
+            }
+        }
+    }
 
     // --- GROUP BY --- (needed for correct count when aggregates are used)
     let group_by = fragment::render_group_by(&plan.select, Some(table_alias), ctx);
@@ -144,9 +152,16 @@ pub fn render_read_count_source(
     // --- Assemble (no ORDER BY, no LIMIT/OFFSET) ---
     let mut sql = format!("SELECT {select_clause} FROM {from_clause}");
 
-    if let Some(wc) = where_clause {
+    let mut where_parts: Vec<&str> = Vec::new();
+    if let Some(wc) = &where_clause {
+        where_parts.push(wc);
+    }
+    for pred in &inner_exists {
+        where_parts.push(pred);
+    }
+    if !where_parts.is_empty() {
         sql.push_str(" WHERE ");
-        sql.push_str(&wc);
+        sql.push_str(&where_parts.join(" AND "));
     }
 
     if let Some(gb) = group_by {
@@ -177,26 +192,32 @@ fn render_embed(
 ) -> Result<String, Error> {
     let child_plan = &embed.plan;
     let child_table_ref = ctx.qualified_table(&child_plan.target.schema, &child_plan.target.name);
-    let child_alias = &child_plan.target.name;
+    // Unique alias avoids colliding with `parent_alias` on self-referencing FKs.
+    let child_alias = ctx.next_alias(&child_plan.target.name);
     let sub_alias = ctx.next_alias("sub");
 
     // Build the inner SELECT
-    let child_select = fragment::render_select_list(&child_plan.select, Some(child_alias), ctx);
+    let child_select = fragment::render_select_list(&child_plan.select, Some(&child_alias), ctx);
 
     // Build the JOIN condition based on relationship type
-    let join_condition = render_join_condition(&embed.join, parent_alias, child_alias, ctx);
+    let jt_alias = match &embed.join {
+        ResolvedJoin::Junction { junction_table, .. } => Some(ctx.next_alias(&junction_table.name)),
+        _ => None,
+    };
+    let join_condition =
+        render_join_condition(&embed.join, parent_alias, &child_alias, jt_alias.as_deref(), ctx);
 
     // Build inner query with child's own filters
     let child_where = fragment::render_where_clause(
         &child_plan.filters,
         &child_plan.logic_filters,
-        Some(child_alias),
+        Some(&child_alias),
         ctx,
     );
 
     let mut inner_sql = format!(
         "SELECT {child_select} FROM {child_table_ref} AS {}",
-        ctx.quote_ident(child_alias)
+        ctx.quote_ident(&child_alias)
     );
 
     // Add junction table join for M2M
@@ -209,7 +230,7 @@ fn render_embed(
     } = &embed.join
     {
         let jt_ref = ctx.qualified_table(&junction_table.schema, &junction_table.name);
-        let jt_alias = &junction_table.name;
+        let jt_alias = jt_alias.as_deref().unwrap_or(&junction_table.name);
         inner_sql.push_str(&format!(
             " INNER JOIN {jt_ref} AS {} ON ",
             ctx.quote_ident(jt_alias)
@@ -223,7 +244,7 @@ fn render_embed(
                     "{}.{} = {}.{}",
                     ctx.quote_ident(jt_alias),
                     ctx.quote_ident(jc),
-                    ctx.quote_ident(child_alias),
+                    ctx.quote_ident(&child_alias),
                     ctx.quote_ident(tc),
                 )
             })
@@ -240,7 +261,7 @@ fn render_embed(
     inner_sql.push_str(&conditions.join(" AND "));
 
     // ORDER BY for child
-    if let Some(ob) = fragment::render_order_clause(&child_plan.order, Some(child_alias), ctx) {
+    if let Some(ob) = fragment::render_order_clause(&child_plan.order, Some(&child_alias), ctx) {
         inner_sql.push_str(" ORDER BY ");
         inner_sql.push_str(&ob);
     }
@@ -307,13 +328,18 @@ fn render_embed_exists(
 
     let child_plan = &embed.plan;
     let child_table_ref = ctx.qualified_table(&child_plan.target.schema, &child_plan.target.name);
-    let child_alias = &child_plan.target.name;
+    let child_alias = ctx.next_alias(&child_plan.target.name);
+    let jt_alias = match &embed.join {
+        ResolvedJoin::Junction { junction_table, .. } => Some(ctx.next_alias(&junction_table.name)),
+        _ => None,
+    };
 
-    let join_condition = render_join_condition(&embed.join, parent_alias, child_alias, ctx);
+    let join_condition =
+        render_join_condition(&embed.join, parent_alias, &child_alias, jt_alias.as_deref(), ctx);
 
     let mut inner = format!(
         "SELECT 1 FROM {child_table_ref} AS {}",
-        ctx.quote_ident(child_alias)
+        ctx.quote_ident(&child_alias)
     );
 
     // Junction table for M2M (mirrors render_embed).
@@ -325,7 +351,7 @@ fn render_embed_exists(
     } = &embed.join
     {
         let jt_ref = ctx.qualified_table(&junction_table.schema, &junction_table.name);
-        let jt_alias = &junction_table.name;
+        let jt_alias = jt_alias.as_deref().unwrap_or(&junction_table.name);
         inner.push_str(&format!(
             " INNER JOIN {jt_ref} AS {} ON ",
             ctx.quote_ident(jt_alias)
@@ -338,7 +364,7 @@ fn render_embed_exists(
                     "{}.{} = {}.{}",
                     ctx.quote_ident(jt_alias),
                     ctx.quote_ident(jc),
-                    ctx.quote_ident(child_alias),
+                    ctx.quote_ident(&child_alias),
                     ctx.quote_ident(tc),
                 )
             })
@@ -349,7 +375,7 @@ fn render_embed_exists(
     let child_where = fragment::render_where_clause(
         &child_plan.filters,
         &child_plan.logic_filters,
-        Some(child_alias),
+        Some(&child_alias),
         ctx,
     );
 
@@ -419,6 +445,7 @@ fn render_join_condition(
     join: &ResolvedJoin,
     parent_alias: &str,
     child_alias: &str,
+    junction_alias: Option<&str>,
     ctx: &RenderContext<'_>,
 ) -> String {
     match join {
@@ -449,7 +476,7 @@ fn render_join_condition(
             ..
         } => {
             // For M2M: the WHERE condition links parent → junction
-            let jt_alias = &junction_table.name;
+            let jt_alias = junction_alias.unwrap_or(&junction_table.name);
             let conditions: Vec<String> = junction_source_columns
                 .iter()
                 .zip(source_columns.iter())
@@ -555,5 +582,38 @@ mod tests {
         assert!(sql.contains("\"users\".\"name\""));
         assert!(sql.contains("FROM \"public\".\"users\" AS \"users\""));
         assert!(sql.contains("LIMIT 10"));
+    }
+
+    #[test]
+    fn test_self_join_embed_uses_distinct_alias_and_inner_count_matches() {
+        let mut plan = make_simple_read_plan();
+        plan.target = QualifiedIdentifier::new("public", "folders");
+        let child = ReadPlan {
+            target: QualifiedIdentifier::new("public", "folders"),
+            ..make_simple_read_plan()
+        };
+        plan.embeds.push(EmbeddedResource {
+            name: "folders".into(),
+            alias: Some("children".into()),
+            join: ResolvedJoin::Direct {
+                source_columns: vec!["id".into()],
+                target_columns: vec!["parent_id".into()],
+                target_table: QualifiedIdentifier::new("public", "folders"),
+                cardinality: Cardinality::O2M,
+            },
+            join_type: Some(JoinType::Inner),
+            plan: child,
+            is_spread: false,
+        });
+
+        let mut ctx = RenderContext::new(&POSTGRES);
+        let sql = render_read(&plan, &mut ctx).unwrap();
+        // Child subquery must not reuse the outer `"folders"` alias.
+        assert!(!sql.contains("\"folders\".\"parent_id\" = \"folders\".\"id\""), "{sql}");
+        assert!(sql.contains("\"parent_id\" = \"folders\".\"id\""), "{sql}");
+
+        let mut count_ctx = RenderContext::new(&POSTGRES);
+        let count_sql = render_read_count_source(&plan, &mut count_ctx).unwrap();
+        assert!(count_sql.contains("EXISTS ("), "{count_sql}");
     }
 }
