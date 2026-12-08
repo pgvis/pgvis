@@ -1,4 +1,5 @@
 ---
+import SiteIcon from "../components/SiteIcon.astro";
 import Layout from "../layouts/Landing.astro";
 ---
 <Layout title="Page not found — pgvis" description="Find your way back to the pgvis documentation or homepage." noindex>
@@ -6,6 +7,6 @@ import Layout from "../layouts/Landing.astro";
     <p class="kicker">HTTP 404</p>
     <h1>Page not found</h1>
     <p>This address doesn’t match a pgvis page. Search the documentation for a command, setting, or guide.</p>
-    <div class="actions"><a class="btn primary" href="/introduction/">Open documentation</a><a class="btn secondary" href="/">Go to homepage</a></div>
+    <div class="actions"><a class="btn primary" href="/introduction/"><SiteIcon name="open-book" />Open documentation</a><a class="btn secondary" href="/"><SiteIcon name="left-arrow" />Go to homepage</a></div>
   </main>
 </Layout>

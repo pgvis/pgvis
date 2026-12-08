@@ -256,3 +256,5 @@ main h1 { letter-spacing: -.045em; line-height: 1.12; }
 }
 pre.mermaid .node rect { rx: 7px; ry: 7px; }
 pre.mermaid .flowchart-link { stroke-width: 1.7px; }
+
+.sl-markdown-content .project-action svg { margin-inline-end: .25em; vertical-align: -.12em; }

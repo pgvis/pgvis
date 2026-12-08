@@ -3,6 +3,7 @@ title: Quick start
 description: Create a small book catalog, serve it with pgvis, and query the same schema over REST and MCP.
 ---
 
+import SiteIcon from "../../components/SiteIcon.astro";
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 Start with a fresh local database and two books. By the end you can read one title over HTTP, find its route in OpenAPI, and discover the corresponding MCP tool.
@@ -104,4 +105,4 @@ Pass `{"select":"title","filters":{"id":"eq.1"}}` as the tool arguments to retri
 
 Stop the local server with Ctrl+C. For a shared PostgreSQL deployment, configure a dedicated request role and authentication as described in the [security guide](/guides/security/).
 
-To save the project for later, [star pgvis on GitHub](https://github.com/pgvis/pgvis). To try a change locally, follow the [source build instructions](/installation/#from-source-cargo).
+To save the project for later, <a class="project-action" href="https://github.com/pgvis/pgvis"><SiteIcon name="star" />star pgvis on GitHub</a>. To try a change locally, follow the [source build instructions](/installation/#from-source-cargo).

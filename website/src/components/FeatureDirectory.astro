@@ -1,19 +1,19 @@
 ---
-import { Icon } from "@astrojs/starlight/components";
+import SiteIcon from "./SiteIcon.astro";
 
 const sections = {
   interfaces: [
-    { title: "REST API", icon: "list-format", href: "/guides/rest-api/", detail: "Filter, join, and update rows with HTTP requests." },
-    { title: "MCP tools", icon: "puzzle", href: "/guides/mcp/", detail: "Let agents discover tables and call typed tools." },
+    { title: "REST API", icon: "rest", href: "/guides/rest-api/", detail: "Filter, join, and update rows with HTTP requests." },
+    { title: "MCP tools", icon: "plug", href: "/guides/mcp/", detail: "Let agents discover tables and call typed tools." },
     { title: "OpenAPI", icon: "document", href: "/reference/openapi/", detail: "Export the paths and operations in your schema." },
   ],
   features: [
-    { title: "Read replicas & failover", icon: "random", href: "/guides/replicas/", detail: "Route reads to healthy standbys and reconnect after promotion." },
-    { title: "Response caching", icon: "list-format", href: "/guides/caching/", detail: "Cache primary-key reads and measure hits and misses." },
-    { title: "Security & access", icon: "approve-check-circle", href: "/guides/security/", detail: "Apply PostgreSQL roles and row-level policies per caller." },
-    { title: "Pub/Sub", icon: "comment", href: "/guides/pubsub/", detail: "Deliver PostgreSQL notifications to SSE subscribers." },
+    { title: "Read replicas & failover", icon: "replicas", href: "/guides/replicas/", detail: "Route reads to healthy standbys and reconnect after promotion." },
+    { title: "Response caching", icon: "cache", href: "/guides/caching/", detail: "Cache primary-key reads and measure hits and misses." },
+    { title: "Security & access", icon: "shield", href: "/guides/security/", detail: "Apply PostgreSQL roles and row-level policies per caller." },
+    { title: "Pub/Sub", icon: "broadcast", href: "/guides/pubsub/", detail: "Deliver PostgreSQL notifications to SSE subscribers." },
     { title: "Rust embedding", icon: "puzzle", href: "/guides/embedding/", detail: "Mount the router or MCP server inside a Rust application." },
-    { title: "Schema reload", icon: "setting", href: "/reference/architecture/#schema-cache", detail: "Refresh routes and tool definitions after a migration." },
+    { title: "Schema reload", icon: "reload", href: "/reference/architecture/#schema-cache", detail: "Refresh routes and tool definitions after a migration." },
   ],
 } as const;
 interface Props { group: keyof typeof sections; }
@@ -21,7 +21,7 @@ interface Props { group: keyof typeof sections; }
 <ul class="features not-content">
   {sections[Astro.props.group].map(({ title, icon, href, detail }) => (
     <li><a href={href}>
-      <span class="feature-icon"><Icon name={icon} size="1.2rem" /></span>
+      <span class="feature-icon"><SiteIcon name={icon} size="1.2rem" /></span>
       <strong>{title}</strong>
       <span class="detail">{detail}</span>
     </a></li>

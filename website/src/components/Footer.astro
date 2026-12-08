@@ -1,4 +1,5 @@
 ---
+import SiteIcon from "./SiteIcon.astro";
 import Default from "@astrojs/starlight/components/Footer.astro";
 ---
 <Default><slot /></Default>
@@ -6,9 +7,9 @@ import Default from "@astrojs/starlight/components/Footer.astro";
   <a href="/">pgvis home</a>
   <a href="/vision/">Roadmap</a>
   <a href="/blog/">Blog</a>
-  <a href="https://github.com/pgvis/pgvis">GitHub</a>
+  <a href="https://github.com/pgvis/pgvis"><SiteIcon name="github" />GitHub</a>
 </nav>
 <style>
   .project-links { display: flex; flex-wrap: wrap; gap: .4rem 1.1rem; margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--sl-color-gray-5); }
-  .project-links a { color: var(--sl-color-text); font-size: .9rem; text-underline-offset: .2em; }
+  .project-links a { display: inline-flex; align-items: center; gap: .4em; color: var(--sl-color-text); font-size: .9rem; text-underline-offset: .2em; }
 </style>

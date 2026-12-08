@@ -20,9 +20,9 @@ The `pgvis-lib` crate includes all backends and MCP by default. Feature flags:
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `postgres` | ✓ | PostgreSQL backend |
-| `sqlite` | ✓ | SQLite backend |
-| `mcp` | ✓ | MCP server support |
+| `postgres` | Yes | PostgreSQL backend |
+| `sqlite` | Yes | SQLite backend |
+| `mcp` | Yes | MCP server support |
 
 `pgvis-lib` re-exports the crates it builds on — `pgvis_lib::pgvis_core`, `pgvis_lib::pgvis_router`, and (per feature) `pgvis_lib::pgvis_mcp`, `pgvis_lib::pgvis_postgres`, `pgvis_lib::pgvis_sqlite` — so you don't need to depend on them directly.
 

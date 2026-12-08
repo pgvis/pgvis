@@ -3,6 +3,8 @@ title: Installation
 description: Install the pgvis CLI with Cargo or Nix, check PostgreSQL and SQLite requirements, and choose feature flags for Rust embedding.
 ---
 
+import SiteIcon from "../../components/SiteIcon.astro";
+
 ## Requirements
 
 - **PostgreSQL 17 or newer.** PostgreSQL 17 and 18 are tested; pgvis refuses to start against an older server. No libpq or other system Postgres library is needed — the driver is pure Rust.
@@ -24,7 +26,7 @@ pgvis --version
 
 Cargo installs the executable under `$CARGO_HOME/bin` (usually `~/.cargo/bin`). Add that directory to your PATH if your shell cannot find `pgvis`. To build only in the checkout, use `cargo build --release --bin pgvis` and run `./target/release/pgvis`.
 
-To contribute a change, [fork pgvis on GitHub](https://github.com/pgvis/pgvis/fork) and clone your fork in the first step. The build and install commands are the same.
+To contribute a change, <a class="project-action" href="https://github.com/pgvis/pgvis/fork"><SiteIcon name="fork" />fork pgvis on GitHub</a> and clone your fork in the first step. The build and install commands are the same.
 
 ### Feature flags
 
@@ -32,15 +34,15 @@ The `pgvis` binary always includes the PostgreSQL and SQLite backends. It has on
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `mcp` | ✓ | The `pgvis mcp` subcommand (stdio) and `serve --mcp-http` (Streamable HTTP) |
+| `mcp` | Yes | The `pgvis mcp` subcommand (stdio) and `serve --mcp-http` (Streamable HTTP) |
 
 Backend selection is a feature of the `pgvis-lib` crate, for embedding pgvis in your own application:
 
 | `pgvis-lib` feature | Default | Description |
 |---------|---------|-------------|
-| `postgres` | ✓ | PostgreSQL backend (pure Rust driver, rustls for TLS) |
-| `sqlite` | ✓ | SQLite backend (bundled, no system dependency) |
-| `mcp` | ✓ | MCP server support (stdio + Streamable HTTP) |
+| `postgres` | Yes | PostgreSQL backend (pure Rust driver, rustls for TLS) |
+| `sqlite` | Yes | SQLite backend (bundled, no system dependency) |
+| `mcp` | Yes | MCP server support (stdio + Streamable HTTP) |
 
 For example, a Postgres-only embedding:
 

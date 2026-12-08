@@ -1,4 +1,5 @@
 ---
+import SiteIcon from "../components/SiteIcon.astro";
 import Layout from "../layouts/Landing.astro";
 const milestones = [
   { status: "Available", title: "Database interfaces", detail: "PostgreSQL and SQLite serve table data through REST and MCP. The CLI can export an OpenAPI 3.0 document or the introspected schema.", href: "/introduction/", link: "Explore the interfaces" },
@@ -11,7 +12,7 @@ const milestones = [
   <main id="content" class="container">
     <header class="page-head"><h1>Project roadmap</h1><p>What you can build with pgvis today and what the project is working toward.</p></header>
     <div class="rows">
-      {milestones.map((m) => <section class="row"><div class="kicker">{m.status}</div><div><h2>{m.title}</h2><p>{m.detail}</p><a class="text-link" href={m.href}>{m.link}</a></div></section>)}
+      {milestones.map((m) => <section class="row"><div class="kicker"><SiteIcon name={m.status === "Available" ? "approve-check-circle" : "clock"} size="1rem" />{m.status}</div><div><h2>{m.title}</h2><p>{m.detail}</p><a class="text-link" href={m.href}>{m.link}</a></div></section>)}
     </div>
   </main>
 </Layout>

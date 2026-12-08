@@ -1,4 +1,6 @@
 ---
+import SiteIcon from "../components/SiteIcon.astro";
+
 export interface Props {
   title: string;
   description: string;
@@ -88,7 +90,7 @@ const cfAnalyticsToken = import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN;
           {navigation.map(([label, href, key]) => (
             <a href={href} aria-current={section === key ? (Astro.url.pathname === href ? "page" : "location") : undefined}>{label}</a>
           ))}
-          <a class="repo" href="https://github.com/pgvis/pgvis">GitHub</a>
+          <a class="repo" href="https://github.com/pgvis/pgvis"><SiteIcon name="github" />GitHub</a>
         </div>
       </nav>
     </header>
@@ -106,8 +108,8 @@ const cfAnalyticsToken = import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN;
           <a href="/quickstart/">Quick start</a>
           <a href="/reference/architecture/">Architecture</a>
           <a href="/brand/">Brand assets</a>
-          <a href="https://github.com/pgvis/pgvis/issues">GitHub issues</a>
-          <a href="https://github.com/pgvis/pgvis/fork">Fork pgvis</a>
+          <a href="https://github.com/pgvis/pgvis/issues"><SiteIcon name="issue" />GitHub issues</a>
+          <a href="https://github.com/pgvis/pgvis/fork"><SiteIcon name="fork" />Fork pgvis</a>
         </nav>
       </div>
       <div class="container credit">© {new Date().getFullYear()} pgvis contributors · Apache-2.0 OR MIT</div>

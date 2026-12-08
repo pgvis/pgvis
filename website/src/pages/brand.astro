@@ -1,11 +1,12 @@
 ---
+import SiteIcon from "../components/SiteIcon.astro";
 import Layout from "../layouts/Landing.astro";
 const groups = [
-  { title: "Logo lockups", files: ["lockup-brand", "lockup-dark", "lockup-mono-ink", "lockup-mono-paper"] },
-  { title: "Wordmarks", files: ["wordmark-brand", "wordmark-ink", "wordmark-paper"] },
-  { title: "Prism marks", files: ["mark-prism", "mark-prism-mono-ink", "mark-prism-mono-paper"] },
-  { title: "App icons", files: ["app-icon-indigo", "app-icon-ink", "app-icon-paper"] },
-  { title: "Social card", files: ["og-image"] },
+  { title: "Logo lockups", files: ["lockup-brand.svg", "lockup-dark.svg", "lockup-mono-ink.svg", "lockup-mono-paper.svg"] },
+  { title: "Wordmarks", files: ["wordmark-brand.svg", "wordmark-ink.svg", "wordmark-paper.svg"] },
+  { title: "Prism marks", files: ["mark-prism.svg", "mark-prism-mono-ink.svg", "mark-prism-mono-paper.svg"] },
+  { title: "App icons", files: ["app-icon-indigo.svg", "app-icon-ink.svg", "app-icon-paper.svg"] },
+  { title: "Social card", files: ["og-image.svg", "og-image.png"] },
 ];
 const colors = { Indigo: "#4f46e5", Violet: "#a78bfa", Cyan: "#22d3ee", Pink: "#f472b6", Ink: "#0b0b14", Paper: "#f5f2eb" };
 ---
@@ -15,7 +16,21 @@ const colors = { Indigo: "#4f46e5", Violet: "#a78bfa", Cyan: "#22d3ee", Pink: "#
     <div class="rows">
       <section class="row"><h2>Using the mark</h2><div><p class="first">Keep one prism-height of clear space around the logo. Preserve the mark’s proportions, orientation, and ray order. Use the light or dark variant that reads clearly against your background.</p><p>The wordmark uses Geist Bold (700). Install Geist when rendering SVGs that include the wordmark.</p></div></section>
       <section class="row"><h2>Palette</h2><div class="palette">{Object.entries(colors).map(([name, hex]) => <div><i style={{background: hex}}></i><span>{name}<small>{hex}</small></span></div>)}</div></section>
-      {groups.map(({title, files}) => <section class="row"><h2>{title}</h2><div class="assets">{files.map((file) => <a href={'/' + file + '.svg'} download><span class:list={["sample", { dark: file.endsWith("paper") && !file.startsWith("app-") || file === "lockup-dark" }]}><img src={'/' + file + '.svg'} alt="" loading="lazy" /></span><span>{file}.svg</span></a>)}{title === "Social card" && <a href="/og-image.png" download><span class="sample"><img src="/og-image.png" alt="" loading="lazy" /></span><span>og-image.png</span></a>}</div></section>)}
+      {groups.map(({ title, files }) => (
+        <section class="row">
+          <h2>{title}</h2>
+          <div class="assets">
+            {files.map((file) => (
+              <a href={'/' + file} download aria-label={`Download ${file}`}>
+                <span class:list={["sample", { dark: file.endsWith("paper.svg") && !file.startsWith("app-") || file === "lockup-dark.svg" }]}>
+                  <img src={'/' + file} alt="" loading="lazy" />
+                </span>
+                <span class="filename"><span>{file}</span><SiteIcon name="download" size="1rem" /></span>
+              </a>
+            ))}
+          </div>
+        </section>
+      ))}
     </div>
   </main>
 </Layout>
@@ -23,7 +38,8 @@ const colors = { Indigo: "#4f46e5", Violet: "#a78bfa", Cyan: "#22d3ee", Pink: "#
   .row .first { margin: 0; }
   .assets, .palette { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: 1rem; }
   .assets a { min-width: 0; border: 1px solid var(--line); border-radius: .5rem; overflow: hidden; background: white; }
-  .assets a > span:last-child { display: block; padding: .6rem; font: .85rem/1.5 var(--font-mono); overflow-wrap: anywhere; }
+  .filename { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .6rem; font: .85rem/1.5 var(--font-mono); overflow-wrap: anywhere; }
+  .filename :global(svg) { flex: none; }
   .sample { display: grid; place-items: center; height: 6.5rem; padding: 1rem; background: #f5f2eb; }
   .sample.dark { background: #171523; }
   .sample img { max-width: 100%; width: 9rem; height: 4.5rem; object-fit: contain; }
