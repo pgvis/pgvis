@@ -49,8 +49,9 @@ The `select` AST is defined in
 variants that drive different SQL: `Field` (column, with optional JSON path,
 `::cast`, aggregate, and post-aggregate cast), `Relation` (an embedded resource
 that becomes a JSON-aggregated subquery, with an optional `!hint` and
-`!inner`/`!left` join type), `Spread` (a to-one relation whose columns are
-flattened into the parent), and `Star`. The informal grammar is documented at
+`!inner`/`!left` join type), `Spread` (a to-one relation; the renderer
+currently emits it as a nested object rather than flattening its columns into
+the parent), and `Star`. The informal grammar is documented at
 the top of that file.
 
 Filter, ordering, logic, range, and cursor types live in

@@ -81,6 +81,7 @@ GRANT EXECUTE ON FUNCTION api.search_items(text) TO authenticated;
 - **Require expiration, audience, and issuer:**
   - `jwt_require_exp = true` (default) rejects tokens without an `exp` claim.
   - Set `jwt_aud` and `jwt_iss` whenever your identity provider issues tokens for multiple services.
+  - `exp` and `nbf` are checked with 60 seconds of leeway for clock skew, so a token is still accepted for up to 60 seconds after its `exp`. Choose token lifetimes with that in mind.
 - **Restrict allowed roles:** Set `allowed_roles` to the exact list of database roles a JWT may assume (e.g., `["authenticated", "support_readonly"]`). Even if a token is minted with `role = "postgres"` or an internal role, pgvis rejects it with `403`. pgvis also unconditionally rejects `role = "none"` (case-insensitive) and whitespace/control characters so no token can reset back to `session_user`.
 - **Fail closed on malformed headers:** With JWT verification enabled, a request carrying a malformed `Authorization` header (e.g. `Basic ...`, empty `Bearer `) receives `401` and never silently falls back to `anon_role`.
 - **Strict config validation:** Both TOML config files and `PGVIS_*` environment variables fail fast at startup on unknown or mistyped keys (e.g. `PGVIS_JWT_SECRETT` or `PGVIS_PUBSUB_AUTHORIZE_FUNCTION` missing `__`).
@@ -143,6 +144,10 @@ session_idle_timeout_secs = 120
 
 By default, `allowed_hosts` accepts loopback only (`localhost`, `127.0.0.1`, `::1`), and `Origin` validation rejects any cross-origin browser request not listed in `allowed_origins`.
 - **Read-only mode:** Set `read_only = true` when exposing an agent that should only browse data (enforced across REST mutations, volatile RPCs, MCP write/RPC tools, and Pub/Sub publish).
+- **Sessions are bounded, and are not credentials:** `max_sessions` caps open sessions; past it a new `initialize` gets `503` with `Retry-After`. Every request is authenticated on its own token, so a leaked session id grants nothing, and a session opened by one caller runs as whoever's token accompanies each later request. With an `anon_role`, anonymous clients can hold sessions too: put a rate limit in front of `/mcp` when it is reachable from untrusted networks.
+- **The catalogue is visible to every caller:** `tools/list` and the `pgvis://` resources list all tables, columns and function signatures in the exposed schemas, whatever the caller's role may do with them. Expose a dedicated API schema, and rely on grants and RLS for the data itself.
+- **Arguments fail closed:** an unknown argument, an unknown filter operator, or an `update_`/`delete_` without a filter is an error, never a wider write. Every string an agent sends reaches PostgreSQL as a bound parameter or as an identifier checked against the schema cache.
+- **Results are untrusted content:** rows returned to an agent can contain text written by other users. Treat tool results as data, not as instructions, in the agent that consumes them.
 
 ### Stdio (`pgvis mcp`)
 

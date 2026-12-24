@@ -80,6 +80,19 @@ These were previously listed as future work but are now fully operational:
   an unfiltered query. Requires subquery wrapping: `LATERAL (SELECT fn(parent.*)) AS alias`.
 - **Relation-scoped ordering.** REST `order` does not yet support
   `order=embed.column.asc` for ordering the parent by a child relation aggregate.
+- **INSERT and NOT NULL domains.** The JSON-recordset INSERT builds the
+  table's whole row type before defaults apply, so a row that omits a column
+  typed as a `NOT NULL` domain fails with `23502` even when the column has a
+  default. UPDATE binds per value and is unaffected.
+- **Spread flattening.** `...rel(cols)` is planned as a to-one embed but
+  rendered as a nested object; hoisting its columns into the parent row is not
+  implemented.
+- **Embeds on writes and function results.** An embed in the `select` of a
+  mutation's `RETURNING` or of an RPC is dropped instead of joined.
+- **Count for function calls.** `count=exact` on a set-returning function
+  yields no total (`Content-Range: …/*`, MCP `total: null`).
+- **MCP tool selection.** Every table and function in an exposed schema becomes
+  a tool; there is no include/exclude list or paging for large schemas.
 - **Parsed but not applied.** `Prefer: missing` and `Prefer: params`, plus the
   `plan_enabled` (EXPLAIN media type) flag, are accepted but not yet wired
   ([preferences.rs](../crates/pgvis-core/src/preferences.rs),

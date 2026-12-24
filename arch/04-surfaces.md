@@ -135,7 +135,12 @@ tool name into `(schema, verb, target)`, maps the verb to a `RequestMethod`
 renders SQL and executes it end-to-end, returning real rows just like REST.
 Filter parsing reuses `query_params::parse_filter` (the exact parser REST uses),
 so the operator grammar is shared rather than a hand-rolled subset; `update`
-and `delete` fail closed on missing or malformed filters. Streamable HTTP authenticates the request and passes the caller’s role and claims to execution. Stdio has no per-call token and uses the configured anonymous role. If a JWT secret is configured without an anonymous role, stdio refuses the call. See [transport.rs](../crates/pgvis-mcp/src/transport.rs).
+and `delete` fail closed on missing or malformed filters, and a table tool
+refuses an argument it does not know rather than dropping it. For `call`, an
+argument is a function argument unless it is a request key (`select`, `limit`,
+…) that no overload names as a parameter. Results are shaped as REST shapes
+them: a scalar function answers with the bare value, and `return: "minimal"`
+answers with `{"affected": n}`. Streamable HTTP authenticates the request and passes the caller’s role and claims to execution. Stdio has no per-call token and uses the configured anonymous role. If a JWT secret is configured without an anonymous role, stdio refuses the call. See [transport.rs](../crates/pgvis-mcp/src/transport.rs).
 
 ## Delivery wrappers
 

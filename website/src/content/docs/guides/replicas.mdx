@@ -29,6 +29,24 @@ On an instance with `diagnostics_enabled = true`, request `GET /pgvis/cache` usi
 
 Even with healthy replicas, some queries must stay on the primary. See the [routing rules](/reference/configuration/#how-replica-routing-works) for views, embeds, casts, aggregates, and function volatility.
 
+MCP tool calls are routed by the same rules: `list_` tools and `STABLE`/`IMMUTABLE` `call_` tools can read from a standby, and every write tool runs on the primary.
+
+## Size the read capacity
+
+Each reader has its own connection pool of `pool.size`, and eligible reads rotate across the readers. The number of reads that can run at once is therefore `pool.size` times the number of eligible readers, and adding a standby adds one pool's worth. Set `primary_reads = true` to include the writer in the rotation, or leave it `false` to keep read load off it.
+
+## When a standby fails
+
+The health monitor checks every reader each `health_check_interval_ms`. A standby that stops answering, or falls more than `max_replication_lag_bytes` behind, leaves the rotation at the next check and reads continue on the others. It rejoins by itself once it is reachable and caught up. A read that was already executing on a standby when it died fails and is not retried.
+
+When no reader is eligible, reads fall back to the primary.
+
+## When the writer fails
+
+With lag checking on (the default), pgvis compares each standby's replay position with the writer's. While the writer is unreachable that comparison cannot be made, so the standbys are excluded, reads fall back to the writer, and they fail with `503` along with the writes. Reads come back with the writer.
+
+To keep serving reads through a writer outage, set `max_replication_lag_bytes = 0` on static `replica_dsns`. Readers are then checked for reachability only and keep answering while the writer is down. The price is that nothing bounds how stale a standby may be, and a DSN that is not a standby is accepted as a reader.
+
 ## Follow a promoted primary
 
 Configure a writer endpoint that follows the current primary, or use a multi-host writer DSN with `target_session_attrs=read-write`. Your PostgreSQL HA system performs the promotion. pgvis can then open a new writer connection to the promoted node.
