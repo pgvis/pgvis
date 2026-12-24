@@ -280,3 +280,83 @@ async fn replica_lag_recovery_primary_loss_and_external_promotion() {
     drop(primary);
     drop(standby);
 }
+
+/// The same routing through the library's MCP tools: reads on the standby,
+/// writes and volatile functions on the primary, and the primary again when
+/// no standby is left.
+#[tokio::test]
+#[ignore = "starts disposable PostgreSQL primary and streaming standby"]
+async fn mcp_tools_read_from_the_standby_and_write_to_the_primary() {
+    use pgvis_lib::pgvis_mcp::{McpContent, McpToolCall, handle_tool_call};
+    use serde_json::json;
+
+    let cluster = Cluster::new();
+    let primary = connect(&cluster.dsn(cluster.primary_port)).await;
+    primary
+        .batch_execute(
+            "CREATE TABLE notes(id int primary key, body text);
+             CREATE FUNCTION in_recovery() RETURNS boolean STABLE LANGUAGE sql AS 'SELECT pg_is_in_recovery()';
+             CREATE FUNCTION write_note(note_id int) RETURNS boolean VOLATILE LANGUAGE sql AS
+               'INSERT INTO notes VALUES (note_id, ''rpc'') RETURNING pg_is_in_recovery()';",
+        )
+        .await
+        .unwrap();
+    let config = pgvis_core::Config {
+        schemas: vec!["public".into()],
+        replica: ReplicaConfig {
+            replica_dsns: vec![cluster.dsn(cluster.standby_port)],
+            primary_reads: false,
+            discovery: None,
+            health_check_interval_ms: 50,
+            max_replication_lag_bytes: 1 << 20,
+        },
+        ..Default::default()
+    };
+    let c = pgvis_lib::Builder::new(cluster.writer_dsn())
+        .config(config)
+        .insecure_no_auth()
+        .build_components()
+        .await
+        .unwrap();
+    let tool = async |name: &str, arguments: serde_json::Value| {
+        let call = McpToolCall {
+            name: name.to_string(),
+            arguments,
+        };
+        let result =
+            handle_tool_call(&call, &c.cache.load(), &c.dialect, &c.config, &*c.backend).await;
+        let McpContent::Text { text } = &result.content[0];
+        assert!(!result.is_error, "{name}: {text}");
+        serde_json::from_str::<serde_json::Value>(text).unwrap()
+    };
+    let eligible = || c.backend.reader_pool_status().iter().filter(|r| r.eligible).count();
+    eventually("standby eligible", async || eligible() == 1).await;
+
+    // A STABLE function is a read: every call lands on the standby.
+    for _ in 0..10 {
+        assert_eq!(tool("public-call_in_recovery", json!({})).await, json!(true));
+    }
+    // Writes and VOLATILE functions run on the primary.
+    assert_eq!(
+        tool("public-create_notes", json!({ "rows": { "id": 1, "body": "tool" }, "select": "id" })).await,
+        json!([{ "id": 1 }])
+    );
+    assert_eq!(tool("public-call_write_note", json!({ "note_id": 2 })).await, json!(false));
+    // The table read comes from the standby, once it has replayed them.
+    eventually("standby replays the writes", async || {
+        tool("public-list_notes", json!({ "select": "id", "order": "id" })).await
+            == json!([{ "id": 1 }, { "id": 2 }])
+    })
+    .await;
+
+    // With the standby gone, reads fall back to the primary without errors.
+    cluster.control("standby", "stop");
+    eventually("stopped standby excluded", async || eligible() == 0).await;
+    assert_eq!(tool("public-call_in_recovery", json!({})).await, json!(false));
+    assert_eq!(
+        tool("public-list_notes", json!({ "select": "id", "filters": { "id": "eq.2" } })).await,
+        json!([{ "id": 2 }])
+    );
+    drop(c);
+    drop(primary);
+}
