@@ -401,6 +401,57 @@ async fn test_update_with_filter() {
 }
 
 #[tokio::test]
+async fn test_update_array_and_json_columns_from_json() {
+    // A JSON array used to reach an array column as its JSON text (`22P02`).
+    // The table also has a NOT NULL domain column the body does not mention:
+    // reading the body through the table's whole row type would reject it.
+    let resp = patch_prefer(
+        "/api/test/domain_rows?id=eq.1&select=label,tags,grid,docs,n",
+        json!({
+            "tags": ["a", "b,c", "d\"e\\f", null],
+            "grid": [[1, 2], [3, 4]],
+            "docs": [{"k": [1, null]}, [1, 2], "text"],
+            "n": 5
+        }),
+        "return=representation",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!([{
+            "label": "first",
+            "tags": ["a", "b,c", "d\"e\\f", null],
+            "grid": [[1, 2], [3, 4]],
+            "docs": [{"k": [1, null]}, [1, 2], "text"],
+            "n": 5
+        }])
+    );
+
+    // An empty array, and an array for a json column (not an array column).
+    let resp = patch_prefer(
+        "/api/test/domain_rows?id=eq.1&select=tags",
+        json!({ "tags": [] }),
+        "return=representation",
+    )
+    .await;
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, json!([{ "tags": [] }]));
+    let marker = "update-json-array";
+    post_prefer("/api/test/menagerie", json!({"col_text": marker}), "return=minimal").await;
+    let resp = patch_prefer(
+        &format!("/api/test/menagerie?col_text=eq.{marker}&select=col_jsonb,col_int_arr"),
+        json!({ "col_jsonb": [1, {"a": 2}], "col_int_arr": [7, 8] }),
+        "return=representation",
+    )
+    .await;
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, json!([{ "col_jsonb": [1, {"a": 2}], "col_int_arr": [7, 8] }]));
+    delete(&format!("/api/test/menagerie?col_text=eq.{marker}")).await;
+}
+
+#[tokio::test]
 async fn test_update_multiple_rows() {
     let resp = patch_prefer(
         "/api/test/items?category=eq.tools",

@@ -317,8 +317,65 @@ fn plan_mutate(
         embeds,
         count,
         preferences: request.preferences.clone(),
-        body: request.body.clone(),
+        body: match request.method {
+            RequestMethod::Patch | RequestMethod::Put => {
+                array_values_as_literals(request.body.as_ref(), table)
+            }
+            _ => request.body.clone(),
+        },
     }))
+}
+
+/// An UPDATE binds one text parameter per value, and a JSON array bound as its
+/// JSON text (`["a","b"]`) is not an array literal. For an array column,
+/// rewrite it to one (`{"a","b"}`). INSERT reads the whole body as JSON
+/// instead; doing the same here would build the table's full row type, which
+/// fails when a column the body leaves out has a NOT NULL domain.
+fn array_values_as_literals(
+    body: Option<&RequestBody>,
+    table: &crate::cache::Table,
+) -> Option<RequestBody> {
+    let Some(RequestBody::Single(serde_json::Value::Object(row))) = body else {
+        return body.cloned();
+    };
+    let row = row
+        .iter()
+        .map(|(name, value)| {
+            let array_type = table
+                .columns
+                .get(name)
+                .map(|c| c.typ.as_str())
+                .filter(|t| t.ends_with("[]"));
+            let value = match (value, array_type) {
+                (serde_json::Value::Array(items), Some(typ)) => {
+                    pg_array_literal(items, typ.starts_with("json")).into()
+                }
+                _ => value.clone(),
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    Some(RequestBody::Single(serde_json::Value::Object(row)))
+}
+
+/// An array literal for JSON `items`. A nested JSON array is a
+/// further dimension, except in a `json[]`/`jsonb[]` column (`json_elements`),
+/// where every element is one JSON value.
+fn pg_array_literal(items: &[serde_json::Value], json_elements: bool) -> String {
+    use serde_json::Value;
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let elements: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            Value::Null => "NULL".to_string(),
+            _ if json_elements => quote(&item.to_string()),
+            Value::Array(inner) => pg_array_literal(inner, false),
+            Value::String(s) => quote(s),
+            Value::Bool(_) | Value::Number(_) => item.to_string(),
+            Value::Object(_) => quote(&item.to_string()),
+        })
+        .collect();
+    format!("{{{}}}", elements.join(","))
 }
 
 // ---------------------------------------------------------------------------

@@ -68,7 +68,7 @@ fn render_filter(
         return fts;
     }
 
-    // Quantified comparison: `col op ANY(ARRAY[...])` / `ALL(...)`.
+    // Quantified comparison: `col op ANY($1)` / `ALL($1)`.
     if let Some(quantifier) = filter.quantifier {
         return render_quantified_filter(&col, filter, quantifier, negation, ctx);
     }
@@ -165,7 +165,11 @@ fn render_fts_filter(
     }
 }
 
-/// Render a quantified comparison: `col op ANY(ARRAY[...])` / `ALL(...)`.
+/// Render a quantified comparison: `col op ANY($1)` / `ALL($1)`.
+///
+/// The operand is one array-literal parameter (`{a,b}`), which Postgres types
+/// as an array of the column's type. `ARRAY[$1, $2]` would be `text[]`, and
+/// `integer = ANY(text[])` has no operator.
 fn render_quantified_filter(
     col: &str,
     filter: &ResolvedFilter,
@@ -183,16 +187,26 @@ fn render_quantified_filter(
         let holds = matches!(quantifier, Quantifier::All) != filter.negated;
         return if holds { "TRUE" } else { "FALSE" }.to_string();
     }
-    let placeholders = match &filter.value {
-        FilterValue::List(values) => values
-            .iter()
-            .map(|v| ctx.push_param(Value::from(v.as_str())))
-            .collect::<Vec<_>>()
-            .join(", "),
-        other => push_filter_value(other, ctx),
+    let literal = match &filter.value {
+        FilterValue::List(values) => {
+            let elements: Vec<String> = values
+                .iter()
+                .map(|v| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            format!("{{{}}}", elements.join(","))
+        }
+        FilterValue::Single(literal) => literal.clone(),
+        FilterValue::Is(_) => String::new(),
     };
+    // PostgREST convention: LIKE/ILIKE patterns use `*` instead of `%`.
+    let literal = if matches!(filter.operator, Operator::Like | Operator::ILike) {
+        literal.replace('*', "%")
+    } else {
+        literal
+    };
+    let placeholder = ctx.push_param(Value::from(literal));
     let sql_op = operator_to_sql(&filter.operator);
-    format!("{negation}{col} {sql_op} {quant}(ARRAY[{placeholders}])")
+    format!("{negation}{col} {sql_op} {quant}({placeholder})")
 }
 
 /// Render a filter that has a dialect-specific rewrite annotation.

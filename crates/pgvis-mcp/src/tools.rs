@@ -265,7 +265,45 @@ pub async fn handle_tool_call_with_auth(
     }
 
     // 3. Build ApiRequest from tool arguments
-    let args = call.arguments.as_object();
+    let all_args = call.arguments.as_object();
+
+    // A function parameter that shares a request key's name (`count`, `limit`)
+    // is a function argument, as on REST where it travels in the body.
+    let fn_params: Vec<&str> = if verb == "call" {
+        cache
+            .routines
+            .get(&QualifiedIdentifier::new(schema, target))
+            .into_iter()
+            .flatten()
+            .flat_map(|r| r.params.iter().map(|p| p.name.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let request_args: Option<serde_json::Map<String, serde_json::Value>> = all_args.map(|a| {
+        a.iter()
+            .filter(|(k, _)| !fn_params.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    let args = request_args.as_ref();
+
+    // A misspelled key (`filter`, `annd`) must not be dropped: on a write that
+    // would silently widen the rows it touches.
+    if verb != "call" {
+        let unknown = args.and_then(|a| {
+            a.keys()
+                .find(|k| !RPC_RESERVED_KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "rows" | "values"))
+        });
+        if let Some(key) = unknown {
+            return McpToolResult::error_structured(
+                pgvis_core::error::ErrorCode::InvalidFilter.as_str(),
+                format!("unknown argument `{key}` for {verb}_{target}"),
+                None,
+                Some("See the tool's input schema for the accepted arguments.".to_string()),
+            );
+        }
+    }
 
     let select = match args
         .and_then(|a| a.get("select"))
@@ -321,9 +359,9 @@ pub async fn handle_tool_call_with_auth(
             // otherwise a caller sending e.g. `{"count": true}` would have
             // `count` forwarded as a bogus function argument.
             let mut body_map = serde_json::Map::new();
-            if let Some(a) = args {
+            if let Some(a) = all_args {
                 for (k, v) in a {
-                    if !RPC_RESERVED_KEYS.contains(&k.as_str()) {
+                    if !RPC_RESERVED_KEYS.contains(&k.as_str()) || fn_params.contains(&k.as_str()) {
                         body_map.insert(k.clone(), v.clone());
                     }
                 }
@@ -336,6 +374,15 @@ pub async fn handle_tool_call_with_auth(
         }
         _ => None,
     };
+
+    if verb == "update" && body.is_none() {
+        return McpToolResult::error_structured(
+            pgvis_core::error::ErrorCode::InvalidBody.as_str(),
+            "`values` is required: an object of column → new value",
+            None,
+            None,
+        );
+    }
 
     let on_conflict = args
         .and_then(|a| a.get("on_conflict"))
@@ -403,6 +450,7 @@ pub async fn handle_tool_call_with_auth(
     // Parse preferences (MCP-18 + MCP-20). return/resolution prefs only apply to
     // table mutations, so gate on that (not on RPC volatility).
     let preferences = parse_mcp_preferences(args, is_table_mutation);
+    let return_minimal = preferences.return_repr == Some(PreferReturn::Minimal);
 
     // A malformed order is a hard parse error (PGRST100), matching REST, rather
     // than silently defaulting an unknown direction to asc.
@@ -547,7 +595,23 @@ pub async fn handle_tool_call_with_auth(
                 .and_then(json_as_bool)
                 .unwrap_or(false);
 
-            if count_requested {
+            // A scalar function answers with the bare value, as on REST.
+            let mut result = result;
+            if let ActionPlan::Call(c) = &plan
+                && c.is_singular
+                && !c.function_info.returns_set
+                && !c.function_info.returns_table
+            {
+                result.body = unwrap_scalar_result(std::mem::take(&mut result.body));
+            }
+
+            if return_minimal {
+                let affected = result
+                    .body
+                    .as_array()
+                    .map_or(0, Vec::len);
+                McpToolResult::success(serde_json::json!({ "affected": affected }))
+            } else if count_requested {
                 let response = serde_json::json!({
                     "rows": result.body,
                     "total": result.total_count,
@@ -563,6 +627,21 @@ pub async fn handle_tool_call_with_auth(
             }
         }
         Err(err) => McpToolResult::from_core_error_with_verbosity(&err, config.verbose_errors),
+    }
+}
+
+/// `[{"result": v}]`, the renderer's shape for a scalar function, as `v`.
+fn unwrap_scalar_result(body: serde_json::Value) -> serde_json::Value {
+    match body {
+        serde_json::Value::Array(mut rows)
+            if rows.len() == 1
+                && rows[0]
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("result")) =>
+        {
+            rows[0]["result"].take()
+        }
+        other => other,
     }
 }
 
@@ -775,7 +854,7 @@ fn make_create_tool(routing: &RoutingConfig, schema: &str, table: &Table) -> Mcp
                 "return": {
                     "type": "string",
                     "enum": ["representation", "minimal"],
-                    "description": "Whether to return the affected rows (representation) or nothing (minimal)"
+                    "description": "Return the affected rows (representation) or only their count (minimal)"
                 },
                 "resolution": {
                     "type": "string",
@@ -819,7 +898,7 @@ fn make_update_tool(routing: &RoutingConfig, schema: &str, table: &Table) -> Mcp
                 "return": {
                     "type": "string",
                     "enum": ["representation", "minimal"],
-                    "description": "Whether to return the affected rows (representation) or nothing (minimal)"
+                    "description": "Return the affected rows (representation) or only their count (minimal)"
                 },
             },
             "required": ["values", "filters"],
@@ -853,7 +932,7 @@ fn make_delete_tool(routing: &RoutingConfig, schema: &str, table: &Table) -> Mcp
                 "return": {
                     "type": "string",
                     "enum": ["representation", "minimal"],
-                    "description": "Whether to return the affected rows (representation) or nothing (minimal)"
+                    "description": "Return the affected rows (representation) or only their count (minimal)"
                 },
             },
             "required": ["filters"],
@@ -906,13 +985,21 @@ fn make_call_tool(
         if properties.contains_key(&param.name) {
             continue;
         }
-        properties.insert(
-            param.name.clone(),
-            serde_json::json!({
-                "type": pg_type_to_json_type(&param.typ),
-                "description": format!("Parameter: {} ({})", param.name, param.typ),
-            }),
-        );
+        let mut property = serde_json::json!({
+            "description": format!("Parameter: {} ({})", param.name, param.typ),
+        });
+        // json/jsonb take any JSON value, so they get no `type`.
+        if let Some(json_type) = pg_type_to_json_type(&param.typ) {
+            property["type"] = json_type.into();
+        }
+        if param.typ.ends_with("[]") {
+            property["description"] = format!(
+                "Parameter: {} ({}), as a PostgreSQL array literal like '{{1,2,3}}'",
+                param.name, param.typ
+            )
+            .into();
+        }
+        properties.insert(param.name.clone(), property);
         let required_by_all = routines
             .iter()
             .all(|r| r.params.iter().any(|p| p.name == param.name && p.required));
@@ -1125,14 +1212,14 @@ fn json_as_bool(v: &serde_json::Value) -> Option<bool> {
 }
 
 /// Map PostgreSQL type names to JSON Schema types (best effort).
-fn pg_type_to_json_type(pg_type: &str) -> &'static str {
-    match pg_type {
+fn pg_type_to_json_type(pg_type: &str) -> Option<&'static str> {
+    Some(match pg_type {
         "integer" | "int4" | "int8" | "bigint" | "smallint" | "int2" => "integer",
         "real" | "float4" | "float8" | "double precision" | "numeric" | "decimal" => "number",
         "boolean" | "bool" => "boolean",
-        "json" | "jsonb" => "object",
+        "json" | "jsonb" => return None,
         _ => "string",
-    }
+    })
 }
 
 /// Parse a select string using the full PostgREST select DSL parser.
@@ -1419,6 +1506,24 @@ mod tests {
         ] {
             assert!(RPC_RESERVED_KEYS.contains(&k), "missing reserved key: {k}");
         }
+    }
+
+    #[test]
+    fn json_parameters_take_any_json_value() {
+        // "object" would make a validating client reject a JSON array or scalar.
+        assert_eq!(pg_type_to_json_type("jsonb"), None);
+        assert_eq!(pg_type_to_json_type("json"), None);
+        assert_eq!(pg_type_to_json_type("int4"), Some("integer"));
+    }
+
+    #[test]
+    fn scalar_result_wrapper_is_unwrapped_only_when_it_is_one() {
+        assert_eq!(unwrap_scalar_result(json!([{ "result": 5 }])), json!(5));
+        assert_eq!(unwrap_scalar_result(json!([{ "result": null }])), json!(null));
+        let rows = json!([{ "result": 1 }, { "result": 2 }]);
+        assert_eq!(unwrap_scalar_result(rows.clone()), rows);
+        let row = json!([{ "result": 1, "other": 2 }]);
+        assert_eq!(unwrap_scalar_result(row.clone()), row);
     }
 
     // ---- order parsing reuse ------------------------------------------------

@@ -393,6 +393,7 @@ impl Builder {
             let mcp_auth_state = pgvis_router::jwt_middleware_state(config.clone());
             let mcp_router = axum::Router::new()
                 .route_service("/mcp", mcp_service)
+                .route_layer(axum::middleware::from_fn(session_limit_is_unavailable))
                 .route_layer(axum::middleware::from_fn(bridge_auth_to_mcp))
                 .route_layer(axum::middleware::from_fn_with_state(
                     mcp_auth_state,
@@ -559,6 +560,33 @@ async fn bridge_auth_to_mcp(
         });
     }
     next.run(req).await
+}
+
+/// The MCP transport answers `500` when it cannot create a session. Hitting
+/// `mcp.max_sessions` is a capacity limit, not a server fault: answer `503`
+/// so clients back off and monitoring does not page on it.
+#[cfg(feature = "mcp")]
+async fn session_limit_is_unavailable(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+
+    let response = next.run(req).await;
+    if response.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 4096).await.unwrap_or_default();
+    let limit = pgvis_mcp::SESSION_LIMIT_MESSAGE.as_bytes();
+    if bytes.windows(limit.len()).any(|w| w == limit) {
+        parts.status = StatusCode::SERVICE_UNAVAILABLE;
+        parts
+            .headers
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
+    parts.headers.remove(header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
 /// Bridges `pgvis_router::DataCache` to `pgvis_mcp::CacheInvalidator`.

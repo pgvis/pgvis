@@ -99,8 +99,18 @@ enum Cmd {
     Inspect,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // `pgvis mcp` parks a blocking thread on stdin. Waiting for it on drop
+    // would hang a SIGTERM/Ctrl-C until the client closed the pipe.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     // Initialize tracing. We always write to stderr — the `mcp` subcommand
     // uses stdout for the JSON-RPC protocol stream, and `openapi`/`inspect`
     // print their JSON output to stdout. Logs on stdout would corrupt any of
