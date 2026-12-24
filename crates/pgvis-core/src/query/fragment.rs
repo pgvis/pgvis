@@ -193,9 +193,9 @@ fn render_quantified_filter(
             let elements: Vec<String> = values.iter().map(|v| element(v)).collect();
             format!("{{{}}}", elements.join(","))
         }
-        // `{a,b}` is already an array literal; a bare value is one element.
-        FilterValue::Single(literal) if literal.starts_with('{') => literal.clone(),
-        FilterValue::Single(value) => format!("{{{}}}", element(value)),
+        // The client's own `{a,b}` array literal; the parser turns a bare or
+        // quoted value into a one-element list instead.
+        FilterValue::Single(literal) => literal.clone(),
         FilterValue::Is(_) => String::new(),
     };
     // PostgREST convention: LIKE/ILIKE patterns use `*` instead of `%`.

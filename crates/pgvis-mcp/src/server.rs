@@ -453,7 +453,7 @@ impl McpServer {
                 // publish its JSON text instead of an empty message.
                 let payload = match args.and_then(|a| a.get("payload")) {
                     Some(serde_json::Value::String(s)) => s.clone(),
-                    Some(serde_json::Value::Null) | None => {
+                    None => {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
                             "Missing required parameter: payload",
                         )]));

@@ -138,9 +138,10 @@ so the operator grammar is shared rather than a hand-rolled subset; `update`
 and `delete` fail closed on missing or malformed filters, and each table tool
 refuses an argument it does not read rather than dropping it. For `call`, a request key (`select`, `limit`, …) is a function argument
 only when the call then matches an overload that names it as a parameter and
-no overload matches without it. A scalar function answers with the bare value,
+no overload matches without it; overloads that match by claiming different
+keys are ambiguous (`PGRST203`). A scalar function answers with the bare value,
 as on REST. `return: "minimal"` answers with `{"affected": n}`, where REST
-answers `204` with no body. Streamable HTTP authenticates the request and passes the caller’s role and claims to execution. Stdio has no per-call token and uses the configured anonymous role. If a JWT secret is configured without an anonymous role, stdio refuses the call. See [transport.rs](../crates/pgvis-mcp/src/transport.rs).
+answers with an empty body. Streamable HTTP authenticates the request and passes the caller’s role and claims to execution. Stdio has no per-call token and uses the configured anonymous role. If a JWT secret is configured without an anonymous role, stdio refuses the call. See [transport.rs](../crates/pgvis-mcp/src/transport.rs).
 
 ## Delivery wrappers
 

@@ -67,7 +67,13 @@ impl Cluster {
                 .unwrap()
                 .port()
         }
-        let root = std::env::temp_dir().join(format!("pgvis-ha-{}", std::process::id()));
+        // The tests in this file run concurrently: one directory per cluster.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pgvis-ha-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir(&root).expect("fixture directory must be new");
         let c = Self {
             root,
@@ -342,12 +348,29 @@ async fn mcp_tools_read_from_the_standby_and_write_to_the_primary() {
         json!([{ "id": 1 }])
     );
     assert_eq!(tool("public-call_write_note", json!({ "note_id": 2 })).await, json!(false));
-    // The table read comes from the standby, once it has replayed them.
     eventually("standby replays the writes", async || {
         tool("public-list_notes", json!({ "select": "id", "order": "id" })).await
             == json!([{ "id": 1 }, { "id": 2 }])
     })
     .await;
+
+    // That read would look the same from the primary. Freeze the standby and
+    // write once more: a table read that does not see the row came from the
+    // standby (one small write stays well inside the lag limit).
+    let standby = connect(&cluster.dsn(cluster.standby_port)).await;
+    standby.batch_execute("SELECT pg_wal_replay_pause()").await.unwrap();
+    tool("public-create_notes", json!({ "rows": { "id": 3, "body": "unseen" } })).await;
+    let third = json!({ "select": "id", "filters": { "id": "eq.3" } });
+    for _ in 0..10 {
+        assert_eq!(eligible(), 1, "the frozen standby must stay eligible");
+        assert_eq!(tool("public-list_notes", third.clone()).await, json!([]));
+    }
+    standby.batch_execute("SELECT pg_wal_replay_resume()").await.unwrap();
+    eventually("standby replays the third write", async || {
+        tool("public-list_notes", third.clone()).await == json!([{ "id": 3 }])
+    })
+    .await;
+    drop(standby);
 
     // With the standby gone, reads fall back to the primary without errors.
     cluster.control("standby", "stop");

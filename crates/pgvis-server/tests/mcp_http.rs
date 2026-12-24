@@ -1,5 +1,9 @@
 //! MCP over Streamable HTTP, served by the router `pgvis_lib::Builder` builds:
 //! the same `with_mcp_http()` path an embedding application uses.
+//!
+//! The tests share one seeded database and run concurrently. Each writes only
+//! rows it marks as its own, and reads of the seed rows say so (`id <= 10`).
+#![cfg(feature = "mcp")]
 
 mod common;
 
@@ -376,15 +380,19 @@ async fn tools_read_write_and_call_like_rest() {
         mcp.call("test-call_add", json!({ "a": 2, "b": 3 })).await,
         (false, json!(5))
     );
-    let (failed, one) = mcp.call("test-call_overloaded", json!({ "a": 1 })).await;
-    let (_, two) = mcp
-        .call("test-call_overloaded", json!({ "a": 1, "b": 2 }))
-        .await;
-    assert!(!failed && one != two, "{one} vs {two}");
+    assert_eq!(
+        mcp.call("test-call_overloaded", json!({ "a": 1 })).await,
+        (false, json!("one:1"))
+    );
+    assert_eq!(
+        mcp.call("test-call_overloaded", json!({ "a": 1, "b": 2 }))
+            .await,
+        (false, json!("two:3"))
+    );
     let (_, items) = mcp
         .call(
             "test-call_get_items",
-            json!({ "select": "id", "order": "id.desc", "limit": 2 }),
+            json!({ "select": "id", "filters": { "id": "lte.10" }, "order": "id.desc", "limit": 2 }),
         )
         .await;
     assert_eq!(items, json!([{ "id": 10 }, { "id": 9 }]));
@@ -509,14 +517,14 @@ async fn tools_run_as_the_verified_role_and_obey_row_level_security() {
 
 /// Every string argument is data. None of these may reach the database as SQL
 /// text (a syntax error would show that one did), take the server down, or
-/// run long enough to have executed the `pg_sleep` they carry.
+/// run long enough to have executed the `pg_sleep(5)` they carry.
 #[tokio::test]
 async fn hostile_arguments_are_never_executed_as_sql() {
     let served = serve(config("test")).await;
     let mut mcp = Session::open(&served.base, None).await;
-    let (_, before) = mcp
-        .call("test-list_items", json!({ "limit": 1, "count": true }))
-        .await;
+    // The seed rows: other tests add and remove rows of their own meanwhile.
+    let seed = json!({ "limit": 1, "count": true, "filters": { "id": "lte.10" } });
+    let (_, before) = mcp.call("test-list_items", seed.clone()).await;
 
     let payloads = [
         "x'; DROP TABLE test.items; --",
@@ -563,9 +571,14 @@ async fn hostile_arguments_are_never_executed_as_sql() {
         ]);
     }
 
-    let started = std::time::Instant::now();
     for (tool, args) in &calls {
+        let started = std::time::Instant::now();
         let (failed, result) = mcp.call(tool, args.clone()).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{tool} {args} took {:?}: an injected pg_sleep ran",
+            started.elapsed()
+        );
         let error_code = code(&result);
         assert_ne!(error_code, "42601", "{tool} {args} reached SQL: {result}");
         assert!(
@@ -573,12 +586,6 @@ async fn hostile_arguments_are_never_executed_as_sql() {
             "{tool} {args} failed without a code: {result}"
         );
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "{} calls took {:?}: an injected pg_sleep ran",
-        calls.len(),
-        started.elapsed()
-    );
     for uri in payloads {
         assert!(
             mcp.resource(&format!("pgvis://{uri}/columns"))
@@ -593,11 +600,10 @@ async fn hostile_arguments_are_never_executed_as_sql() {
     }
 
     // The table, its rows and the server are as they were.
-    let (failed, after) = mcp
-        .call("test-list_items", json!({ "limit": 1, "count": true }))
-        .await;
+    let (failed, after) = mcp.call("test-list_items", seed).await;
     assert!(!failed, "{after}");
-    assert_eq!(after["total"], before["total"]);
+    assert_eq!(before["total"], 10);
+    assert_eq!(after["total"], 10);
 }
 
 #[tokio::test]
@@ -703,6 +709,11 @@ async fn pubsub_publish_delivers_string_and_object_payloads() {
     );
     let (failed, _) = mcp.call("pubsub_publish", json!({ "payload": "x" })).await;
     assert!(failed, "a publish with no channel must be refused");
+    // `null` is a JSON value the schema allows: it is published as its text.
+    let (failed, sent) = mcp
+        .call("pubsub_publish", json!({ "channel": "events", "payload": null }))
+        .await;
+    assert!(!failed && sent["payload_bytes"] == 4, "{sent}");
 }
 
 #[tokio::test]
@@ -711,6 +722,7 @@ async fn mcp_writes_invalidate_the_rest_data_cache() {
     cfg.cache.enabled = true;
     cfg.cache.cache_lists = true;
     cfg.cache.ttl_seconds = 300;
+    cfg.diagnostics_enabled = true;
     let served = serve(cfg).await;
     let mut mcp = Session::open(&served.base, None).await;
     let rest = reqwest::Client::new();
@@ -735,8 +747,22 @@ async fn mcp_writes_invalidate_the_rest_data_cache() {
         )
         .await;
     assert!(!failed, "{row}");
+    // The second read must come from the cache, or the rest proves nothing.
+    let hits = || async {
+        let info: Value = rest
+            .get(format!("{}/pgvis/cache", served.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        info["stats"]["hits"].as_u64().expect("cache stats")
+    };
     assert_eq!(read().await, json!([{ "price": 1.0 }]));
-    assert_eq!(read().await, json!([{ "price": 1.0 }])); // now cached
+    let before = hits().await;
+    assert_eq!(read().await, json!([{ "price": 1.0 }]));
+    assert!(hits().await > before, "the repeated read was not a cache hit");
 
     mcp.call(
         "test-update_items",

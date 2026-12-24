@@ -230,7 +230,7 @@ Comparison and pattern operators support quantifiers for array/set matching:
 | `any` | `= ANY(...)` | `id=eq(any).{1,2,3}` |
 | `all` | `= ALL(...)` | `score=gt(all).{80,90}` |
 
-The value is one PostgreSQL array literal, typed as an array of the column's type, so quantifiers work on numeric, date and text columns alike. `like` and `ilike` patterns use `*` as they do without a quantifier: `name=like(any).{Wid*,*Duck}`. A value without braces is a one-element array (`id=eq(any).5`).
+The value is one PostgreSQL array literal, typed as an array of the column's type, so quantifiers work on numeric, date and text columns alike. `like` and `ilike` patterns use `*` as they do without a quantifier: `name=like(any).{Wid*,*Duck}`. A value without braces is a one-element array (`id=eq(any).5`), and so is a quoted value, whatever it contains (`name=eq(any)."{x}"` matches the text `{x}`).
 
 ---
 
@@ -528,7 +528,7 @@ curl -X POST "http://127.0.0.1:3000/api/public/items" \
 
 On Postgres the rows travel as a single JSON parameter read through `json_populate_recordset`, so there is no bind-parameter ceiling on bulk inserts, and JSON arrays/objects land in array, composite and `json` columns. In a bulk insert the column list is the union of every row's keys; a row that omits one of them inserts `NULL` for it.
 
-Because each row is first read into the table's row type, a column whose type is a `NOT NULL` domain must be present in every inserted row, even when the column has a default: leaving it out is a `23502` error. A plain `NOT NULL` column with a default is not affected.
+Because each row is first read into the table's row type, a column whose type is a `NOT NULL` domain must be present in every inserted row, even when the column has a default: leaving it out is a `23502` error. A plain `NOT NULL` column with a default is not affected, and neither is inserting `{}`, which takes every default.
 
 An insert answers `201 Created` (empty body unless `Prefer: return=representation`). For a single-row insert into a table with a primary key, a `Location` header points at the new row (`/api/public/items?id=eq.42`).
 

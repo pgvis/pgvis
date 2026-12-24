@@ -1,5 +1,5 @@
 //! The `pgvis mcp` binary over real stdio: protocol purity and shutdown.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "mcp"))]
 
 mod common;
 
@@ -69,7 +69,14 @@ impl Cli {
                 .unwrap()
                 .expect("stdout closed");
             // Anything but JSON-RPC on stdout (a log line, say) breaks clients.
-            let message: Value = serde_json::from_str(&line).expect("stdout must be JSON-RPC only");
+            let message: Value =
+                serde_json::from_str(&line).expect("stdout must be JSON-RPC only");
+            // A JSON log line would parse too: every line must be a message.
+            assert_eq!(message["jsonrpc"], "2.0", "not JSON-RPC: {line}");
+            assert!(
+                message.get("method").is_some() || message.get("id").is_some(),
+                "not JSON-RPC: {line}"
+            );
             if message["id"] == json!(id) {
                 return message["result"].clone();
             }

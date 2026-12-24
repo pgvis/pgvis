@@ -123,8 +123,18 @@ fn op_body(ctx: ValueCtx, input: &mut &str) -> Result<(Operator, Option<Quantifi
     if let Some(op) = opt(quant_operator).parse_next(input)? {
         let q = opt(quantifier).parse_next(input)?;
         dot.parse_next(input)?;
+        // Under a quantifier, `{a,b}` is the array itself (`Single`, passed on
+        // as written) and anything else is one element of it (`List`). A
+        // quoted `"{}"` must stay an element: read as an array it is empty,
+        // and `= ALL('{}')` is true for every row.
+        let array = input.starts_with('{');
         let v = value(ctx, input)?;
-        return Ok((op, q, FilterValue::Single(v)));
+        let value = if q.is_some() && !array {
+            FilterValue::List(vec![v])
+        } else {
+            FilterValue::Single(v)
+        };
+        return Ok((op, q, value));
     }
     // Simple operators: cs, cd, ov, sl, sr, nxr, nxl, adj.
     let op = simple_operator.parse_next(input)?;
@@ -363,7 +373,17 @@ mod tests {
         let f = parse_filter("age", "eq(any).18").unwrap();
         assert_eq!(f.operator, Operator::Eq);
         assert_eq!(f.quantifier, Some(Quantifier::Any));
-        assert_eq!(single(&f), "18");
+        // A value without braces is one element.
+        assert_eq!(f.value, FilterValue::List(vec!["18".into()]));
+    }
+
+    #[test]
+    fn parse_quantifier_array_and_quoted_scalar() {
+        let f = parse_filter("age", "eq(any).{18,21}").unwrap();
+        assert_eq!(single(&f), "{18,21}");
+        // Quoted, `{}` is a text value, not an empty array.
+        let f = parse_filter("name", "eq(all).\"{}\"").unwrap();
+        assert_eq!(f.value, FilterValue::List(vec!["{}".into()]));
     }
 
     #[test]

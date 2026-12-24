@@ -131,6 +131,17 @@ async fn function_parameters_named_like_request_keys_are_arguments() {
 #[tokio::test]
 async fn return_minimal_answers_with_the_affected_count_only() {
     let c = components().await;
+    // `count` on a write still answers with the rows and their totals.
+    let (is_error, body) = call_json(
+        &c,
+        &tool_name(&c, "update_items"),
+        json!({ "values": { "in_stock": true }, "filters": { "id": "eq.1" }, "count": true }),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_eq!(body["rows"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["page_total"], 1, "{body}");
+
     let (is_error, body) = call_json(
         &c,
         &tool_name(&c, "update_items"),

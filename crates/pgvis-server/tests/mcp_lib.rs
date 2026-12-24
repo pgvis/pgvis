@@ -1,5 +1,6 @@
 //! `Builder::build_mcp_server()`, the embedding path: the server an application
 //! gets from the library, driven over an in-memory transport and directly.
+#![cfg(feature = "mcp")]
 
 mod common;
 
