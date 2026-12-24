@@ -429,15 +429,18 @@ async fn test_update_array_and_json_columns_from_json() {
         }])
     );
 
-    // An empty array, and an array for a json column (not an array column).
+    // An empty array, and an array whose type only starts like `json`: its
+    // elements are plain values, not JSON documents.
     let resp = patch_prefer(
-        "/api/test/domain_rows?id=eq.1&select=tags",
-        json!({ "tags": [] }),
+        "/api/test/domain_rows?id=eq.1&select=tags,paths",
+        json!({ "tags": [], "paths": ["$.a", "$.b[0]"] }),
         "return=representation",
     )
     .await;
+    assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body, json!([{ "tags": [] }]));
+    assert_eq!(body, json!([{ "tags": [], "paths": ["$.\"a\"", "$.\"b\"[0]"] }]));
+    // An array for a json column (not an array column) stays JSON.
     let marker = "update-json-array";
     post_prefer("/api/test/menagerie", json!({"col_text": marker}), "return=minimal").await;
     let resp = patch_prefer(

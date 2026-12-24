@@ -343,6 +343,20 @@ async fn test_filter_quantified_any_and_all() {
     .await;
     assert_eq!(body, json!([{"id": 1}, {"id": 2}]));
 
+    // A value without braces is a one-element array.
+    let body = assert_json(
+        get("/api/test/items?name=eq(any).Widget&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 1}]));
+    let body = assert_json(
+        get("/api/test/items?id=eq(any).2&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 2}]));
+
     let body = assert_json(
         get("/api/test/items?price=gt(all).{100,900}&select=id").await,
         StatusCode::OK,

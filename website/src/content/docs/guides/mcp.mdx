@@ -281,7 +281,7 @@ Write tools return the affected rows by default. With `"return": "minimal"` they
 }
 ```
 
-Every argument other than the reserved request keys (`select`, `filters`, `order`, `limit`, `offset`, `count`, `and`, `or`, `not.and`, `not.or`, `on_conflict`, `return`, `resolution`) is passed to the function as a named argument. A function parameter that has one of those names (say `count` or `limit`) is passed to the function too, and is not read as a request key.
+Every argument other than the reserved request keys (`select`, `filters`, `order`, `limit`, `offset`, `count`, `and`, `or`, `not.and`, `not.or`, `on_conflict`, `return`, `resolution`) is passed to the function as a named argument. A function parameter that has one of those names (say `count` or `limit`) is passed to the function too, and is not read as a request key. With overloads, that applies only when the call then matches an overload that has the parameter; if the other arguments already match an overload without it, the key keeps its request meaning.
 
 Argument values are sent to Postgres as text and cast to the parameter's type, as on REST. A `json`/`jsonb` parameter takes any JSON value and has no `type` in the input schema. An array parameter takes a PostgreSQL array literal (`"{1,2,3}"`), which its description says.
 
@@ -292,8 +292,8 @@ Write tools fail closed rather than widening what they touch:
 - `update_` and `delete_` with no filter at all (no `filters` entry and no `and`/`or`) are refused — `required: ["filters"]` in the schema is only advisory, and `{}` would otherwise match every row.
 - `filters` that is not an object (LLMs often send `"id.eq.5"` or a list) is an error, not "no filters".
 - An unknown filter operator, a malformed `and`/`or` expression, a malformed `select` or a malformed `order` is an error, never silently dropped or replaced with a default.
-- An argument a table tool does not know (a misspelled `filter` or `annd`) is an error too: dropping it would widen the rows a write touches.
-- `update_` without `values` is a `PGRST102` error.
+- An argument that is not in a table tool's input schema is an error too, whether it is misspelled (`filter`, `annd`) or belongs to another tool (`values` on `create_`): dropping it would widen the rows a write touches. `update_` and `delete_` also accept `order`, `limit` and `offset` to bound the rows they change.
+- `create_` without `rows` and `update_` without `values` are `PGRST102` errors.
 
 These all return `PGRST100` parse errors as tool error results, so the agent can correct its call.
 
@@ -387,7 +387,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-`serve_stdio` returns when the client disconnects, or after SIGINT/SIGTERM once the in-flight tool call has finished.
+`serve_stdio` returns when the client disconnects, or after SIGINT/SIGTERM once the in-flight tool call has finished. Reading stdin parks a blocking thread for as long as the client holds the pipe open, and a tokio runtime waits for that thread when it is dropped. After a signal, exit the process or call `Runtime::shutdown_background()` (as the `pgvis` CLI does); with `#[tokio::main]` alone the process stays up until stdin closes.
 
 Or serve MCP alongside REST on HTTP:
 

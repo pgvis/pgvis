@@ -230,7 +230,7 @@ Comparison and pattern operators support quantifiers for array/set matching:
 | `any` | `= ANY(...)` | `id=eq(any).{1,2,3}` |
 | `all` | `= ALL(...)` | `score=gt(all).{80,90}` |
 
-The value is one PostgreSQL array literal, typed as an array of the column's type, so quantifiers work on numeric, date and text columns alike. `like` and `ilike` patterns use `*` as they do without a quantifier: `name=like(any).{Wid*,*Duck}`.
+The value is one PostgreSQL array literal, typed as an array of the column's type, so quantifiers work on numeric, date and text columns alike. `like` and `ilike` patterns use `*` as they do without a quantifier: `name=like(any).{Wid*,*Duck}`. A value without braces is a one-element array (`id=eq(any).5`).
 
 ---
 

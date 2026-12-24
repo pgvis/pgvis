@@ -192,8 +192,7 @@ impl ServerHandler for McpServer {
                                     "description": "The channel name to publish to (e.g. 'orders.new', 'chat.room1')"
                                 },
                                 "payload": {
-                                    "type": "string",
-                                    "description": "The message payload (UTF-8, max ~7500 bytes). Can be JSON or plain text."
+                                    "description": "The message payload (UTF-8, max ~7500 bytes): a string, or a JSON value that is published as its JSON text."
                                 }
                             },
                             "required": ["channel", "payload"]

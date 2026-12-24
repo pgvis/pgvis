@@ -318,7 +318,7 @@ fn plan_mutate(
         count,
         preferences: request.preferences.clone(),
         body: match request.method {
-            RequestMethod::Patch | RequestMethod::Put => {
+            RequestMethod::Patch | RequestMethod::Put if dialect.supports_array_ops => {
                 array_values_as_literals(request.body.as_ref(), table)
             }
             _ => request.body.clone(),
@@ -348,7 +348,7 @@ fn array_values_as_literals(
                 .filter(|t| t.ends_with("[]"));
             let value = match (value, array_type) {
                 (serde_json::Value::Array(items), Some(typ)) => {
-                    pg_array_literal(items, typ.starts_with("json")).into()
+                    pg_array_literal(items, matches!(typ, "json[]" | "jsonb[]")).into()
                 }
                 _ => value.clone(),
             };

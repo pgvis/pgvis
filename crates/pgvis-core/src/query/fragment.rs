@@ -187,15 +187,15 @@ fn render_quantified_filter(
         let holds = matches!(quantifier, Quantifier::All) != filter.negated;
         return if holds { "TRUE" } else { "FALSE" }.to_string();
     }
+    let element = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
     let literal = match &filter.value {
         FilterValue::List(values) => {
-            let elements: Vec<String> = values
-                .iter()
-                .map(|v| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
-                .collect();
+            let elements: Vec<String> = values.iter().map(|v| element(v)).collect();
             format!("{{{}}}", elements.join(","))
         }
-        FilterValue::Single(literal) => literal.clone(),
+        // `{a,b}` is already an array literal; a bare value is one element.
+        FilterValue::Single(literal) if literal.starts_with('{') => literal.clone(),
+        FilterValue::Single(value) => format!("{{{}}}", element(value)),
         FilterValue::Is(_) => String::new(),
     };
     // PostgREST convention: LIKE/ILIKE patterns use `*` instead of `%`.

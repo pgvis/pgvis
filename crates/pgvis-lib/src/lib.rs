@@ -572,8 +572,13 @@ async fn session_limit_is_unavailable(
 ) -> axum::response::Response {
     use axum::http::{StatusCode, header};
 
+    use axum::body::HttpBody as _;
+
     let response = next.run(req).await;
-    if response.status() != StatusCode::INTERNAL_SERVER_ERROR {
+    // Only a small body of known size is read: the refusal is one line, and
+    // any other 500 must reach the client untouched.
+    let small = response.body().size_hint().upper().is_some_and(|n| n <= 4096);
+    if response.status() != StatusCode::INTERNAL_SERVER_ERROR || !small {
         return response;
     }
     let (mut parts, body) = response.into_parts();
@@ -663,5 +668,56 @@ mod tests {
             .build()
             .await;
         assert!(ok.is_ok(), "insecure_no_auth opt-in should succeed: {:?}", ok.err());
+    }
+}
+
+#[cfg(all(test, feature = "mcp"))]
+mod session_limit_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::session_limit_is_unavailable;
+
+    /// `GET path` against `router`; the raw response, headers and body.
+    async fn get(router: axum::Router, path: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        server.abort();
+        response
+    }
+
+    #[tokio::test]
+    async fn only_the_session_limit_becomes_a_503() {
+        use axum::http::StatusCode;
+        use axum::routing::get as route;
+
+        let limit = format!("failed: {} (2) exceeded", pgvis_mcp::SESSION_LIMIT_MESSAGE);
+        let router = || {
+            let limit = limit.clone();
+            axum::Router::new()
+                .route("/limit", route(move || async move { (StatusCode::INTERNAL_SERVER_ERROR, limit) }))
+                .route("/small", route(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }))
+                .route("/large", route(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "x".repeat(10_000)) }))
+                .layer(axum::middleware::from_fn(session_limit_is_unavailable))
+        };
+
+        let refused = get(router(), "/limit").await;
+        assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+        assert!(refused.to_ascii_lowercase().contains("retry-after: 1"), "{refused}");
+        assert!(refused.ends_with(&limit), "{refused}");
+
+        // Any other 500 is passed on whole, whatever its size.
+        let small = get(router(), "/small").await;
+        assert!(small.starts_with("HTTP/1.1 500") && small.ends_with("boom"), "{small}");
+        let large = get(router(), "/large").await;
+        assert!(large.starts_with("HTTP/1.1 500"), "{}", &large[..80]);
+        assert!(large.ends_with(&"x".repeat(10_000)), "the body was dropped");
     }
 }

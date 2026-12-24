@@ -269,6 +269,12 @@ impl SessionManager for BoundedSessionManager {
 ///
 /// Typically called from the `pgvis mcp` CLI subcommand.
 ///
+/// Reading stdin parks a blocking thread that outlives this call while the
+/// client keeps the pipe open. A tokio runtime waits for that thread when it
+/// is dropped, so after a signal either exit the process or shut the runtime
+/// down with `Runtime::shutdown_background()`, as the CLI does; under
+/// `#[tokio::main]` the process would otherwise hang until stdin closes.
+///
 /// # Errors
 ///
 /// Returns an error if the MCP initialization handshake fails. Transport-level
@@ -288,11 +294,13 @@ pub async fn serve_stdio(server: McpServer) -> Result<(), Box<dyn std::error::Er
     // because the user pressed Ctrl-C right after launch) would hit the
     // process's default signal disposition — which kills it abruptly.
     let service = tokio::select! {
-        served = rmcp::serve_server(server, transport) => served?,
+        // Polled first, so the signal handlers are installed before any I/O.
+        biased;
         reason = &mut shutdown => {
             tracing::info!(reason = %reason, "MCP stdio server shut down before initialize");
             return Ok(());
         }
+        served = rmcp::serve_server(server, transport) => served?,
     };
 
     // On a signal, cancel the service: the rmcp event loop finishes the

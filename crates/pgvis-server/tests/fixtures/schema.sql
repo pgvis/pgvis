@@ -255,9 +255,22 @@ CREATE TABLE test.domain_rows (
     tags text[],
     grid integer[],
     docs jsonb[],
+    paths jsonpath[],
     n integer
 );
 INSERT INTO test.domain_rows (label, n) VALUES ('first', 1);
+
+-- Overloads where only one names a parameter like an MCP request key: the
+-- other must keep reading `limit` as paging (tests/mcp.rs).
+CREATE FUNCTION test.limit_overload(a integer)
+RETURNS SETOF test.items
+LANGUAGE sql STABLE
+AS $$ SELECT * FROM test.items WHERE id >= a ORDER BY id $$;
+
+CREATE FUNCTION test.limit_overload(b integer, "limit" integer)
+RETURNS integer
+LANGUAGE sql IMMUTABLE
+AS $$ SELECT b * "limit" $$;
 
 -- Parameters named like MCP request keys (tests/mcp.rs).
 CREATE FUNCTION test.reserved_args("count" integer, "limit" integer DEFAULT 0)

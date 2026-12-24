@@ -270,13 +270,11 @@ pub async fn handle_tool_call_with_auth(
     // A function parameter that shares a request key's name (`count`, `limit`)
     // is a function argument, as on REST where it travels in the body.
     let fn_params: Vec<&str> = if verb == "call" {
-        cache
+        let overloads = cache
             .routines
             .get(&QualifiedIdentifier::new(schema, target))
-            .into_iter()
-            .flatten()
-            .flat_map(|r| r.params.iter().map(|p| p.name.as_str()))
-            .collect()
+            .map_or(&[][..], Vec::as_slice);
+        claimed_request_keys(overloads, all_args)
     } else {
         Vec::new()
     };
@@ -291,10 +289,8 @@ pub async fn handle_tool_call_with_auth(
     // A misspelled key (`filter`, `annd`) must not be dropped: on a write that
     // would silently widen the rows it touches.
     if verb != "call" {
-        let unknown = args.and_then(|a| {
-            a.keys()
-                .find(|k| !RPC_RESERVED_KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "rows" | "values"))
-        });
+        let known = table_tool_arguments(verb);
+        let unknown = args.and_then(|a| a.keys().find(|k| !known.contains(&k.as_str())));
         if let Some(key) = unknown {
             return McpToolResult::error_structured(
                 pgvis_core::error::ErrorCode::InvalidFilter.as_str(),
@@ -375,10 +371,16 @@ pub async fn handle_tool_call_with_auth(
         _ => None,
     };
 
-    if verb == "update" && body.is_none() {
+    // Without a body an INSERT is `DEFAULT VALUES` and an UPDATE has no SET.
+    let required = match verb {
+        "create" => Some("`rows` is required: a row object, or an array of them"),
+        "update" => Some("`values` is required: an object of column → new value"),
+        _ => None,
+    };
+    if let (Some(message), None) = (required, &body) {
         return McpToolResult::error_structured(
             pgvis_core::error::ErrorCode::InvalidBody.as_str(),
-            "`values` is required: an object of column → new value",
+            message,
             None,
             None,
         );
@@ -597,11 +599,10 @@ pub async fn handle_tool_call_with_auth(
 
             // A scalar function answers with the bare value, as on REST.
             let mut result = result;
-            if let ActionPlan::Call(c) = &plan
-                && c.is_singular
+            let scalar = matches!(&plan, ActionPlan::Call(c) if c.is_singular
                 && !c.function_info.returns_set
-                && !c.function_info.returns_table
-            {
+                && !c.function_info.returns_table);
+            if scalar {
                 result.body = unwrap_scalar_result(std::mem::take(&mut result.body));
             }
 
@@ -611,7 +612,7 @@ pub async fn handle_tool_call_with_auth(
                     .as_array()
                     .map_or(0, Vec::len);
                 McpToolResult::success(serde_json::json!({ "affected": affected }))
-            } else if count_requested {
+            } else if count_requested && !scalar {
                 let response = serde_json::json!({
                     "rows": result.body,
                     "total": result.total_count,
@@ -628,6 +629,64 @@ pub async fn handle_tool_call_with_auth(
         }
         Err(err) => McpToolResult::from_core_error_with_verbosity(&err, config.verbose_errors),
     }
+}
+
+/// The arguments each table tool reads, as its input schema lists them
+/// (plus `order`/`limit`/`offset`, which bound an update or delete).
+fn table_tool_arguments(verb: &str) -> &'static [&'static str] {
+    match verb {
+        "list" => &[
+            "select", "filters", "order", "limit", "offset", "count", "and", "or", "not.and",
+            "not.or",
+        ],
+        "create" => &["rows", "select", "on_conflict", "return", "resolution"],
+        "update" => &[
+            "values", "filters", "select", "return", "and", "or", "not.and", "not.or", "order",
+            "limit", "offset",
+        ],
+        _ => &[
+            "filters", "select", "return", "and", "or", "not.and", "not.or", "order", "limit",
+            "offset",
+        ],
+    }
+}
+
+/// The request keys in `args` that are arguments of the function called.
+///
+/// A key is an argument only if the call then matches an overload: the keys
+/// one overload names must not change how a call to another is read. When the
+/// call also matches an overload without claiming any key, that reading wins,
+/// as it did before such parameters could be passed.
+fn claimed_request_keys<'a>(
+    overloads: &'a [Routine],
+    args: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<&'a str> {
+    let Some(args) = args else {
+        return Vec::new();
+    };
+    overloads
+        .iter()
+        .filter_map(|routine| {
+            let claimed: Vec<&str> = routine
+                .params
+                .iter()
+                .map(|p| p.name.as_str())
+                .filter(|name| RPC_RESERVED_KEYS.contains(name) && args.contains_key(*name))
+                .collect();
+            let is_argument =
+                |key: &str| !RPC_RESERVED_KEYS.contains(&key) || claimed.contains(&key);
+            let matches = args
+                .keys()
+                .filter(|key| is_argument(key))
+                .all(|key| routine.params.iter().any(|p| p.name == *key))
+                && routine
+                    .params
+                    .iter()
+                    .all(|p| !p.required || args.contains_key(&p.name));
+            matches.then_some(claimed)
+        })
+        .min_by_key(Vec::len)
+        .unwrap_or_default()
 }
 
 /// `[{"result": v}]`, the renderer's shape for a scalar function, as `v`.

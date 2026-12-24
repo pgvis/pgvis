@@ -92,6 +92,11 @@ async fn scalar_functions_answer_with_the_bare_value_like_rest() {
         call_json(&c, &add, json!({ "a": 2, "b": 3 })).await,
         (false, json!(5))
     );
+    // `count` has no rows to count there; the value is still bare.
+    assert_eq!(
+        call_json(&c, &add, json!({ "a": 2, "b": 3, "count": true })).await,
+        (false, json!(5))
+    );
     // A set-returning function still answers with rows.
     let (is_error, rows) = call_json(&c, &tool_name(&c, "call_get_items"), json!({})).await;
     assert!(!is_error && rows.as_array().is_some_and(|r| r.len() > 1));
@@ -108,6 +113,18 @@ async fn function_parameters_named_like_request_keys_are_arguments() {
     assert_eq!(
         call_json(&c, &reserved, json!({ "count": 5, "limit": 2 })).await,
         (false, json!(7))
+    );
+
+    // Only one overload has a `limit` parameter. For the other, `limit` is
+    // still paging: one overload's names must not change how another is read.
+    let overloaded = tool_name(&c, "call_limit_overload");
+    assert_eq!(
+        call_json(&c, &overloaded, json!({ "a": 9, "limit": 1, "select": "id" })).await,
+        (false, json!([{ "id": 9 }]))
+    );
+    assert_eq!(
+        call_json(&c, &overloaded, json!({ "b": 3, "limit": 4 })).await,
+        (false, json!(12))
     );
 }
 
@@ -148,6 +165,23 @@ async fn unknown_or_missing_write_arguments_are_refused_and_change_nothing() {
     let (is_error, body) =
         call_json(&c, &tool_name(&c, "list_items"), json!({ "selct": "id" })).await;
     assert!(is_error, "{body}");
+
+    // Another tool's argument is unknown here too. `values` on a create used
+    // to pass, leaving an INSERT with no rows: a row of defaults.
+    let create = tool_name(&c, "create_items");
+    for (tool, args) in [
+        (&create, json!({ "values": { "name": "x", "price": 1 } })),
+        (&create, json!({ "rows": { "name": "x", "price": 1 }, "filters": { "id": "eq.1" } })),
+        (&create, json!({})),
+        (&tool_name(&c, "create_empty_table"), json!({})),
+        (&tool_name(&c, "list_items"), json!({ "rows": { "name": "x" } })),
+        (&tool_name(&c, "delete_items"), json!({ "filters": { "id": "eq.-1" }, "values": {} })),
+    ] {
+        let (is_error, body) = call_json(&c, tool, args.clone()).await;
+        assert!(is_error, "{tool} {args}: {body}");
+        let code = body["error"]["code"].as_str().unwrap();
+        assert!(code == "PGRST100" || code == "PGRST102", "{tool} {args}: {body}");
+    }
 
     let (_, widened) = call_json(
         &c,

@@ -645,6 +645,15 @@ async fn pubsub_publish_delivers_string_and_object_payloads() {
     let names = mcp.tool_names().await;
     assert!(names.iter().any(|n| n == "pubsub_publish"));
     assert!(names.iter().any(|n| n == "pubsub_channels"));
+    // The schema must not make a validating client refuse an object payload.
+    let tools = mcp.rpc("tools/list", json!({})).await.unwrap();
+    let publish = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "pubsub_publish")
+        .unwrap();
+    assert!(publish["inputSchema"]["properties"]["payload"]["type"].is_null());
 
     let mut rx = hub.subscribe("events").await.unwrap();
     let (_, channels) = mcp.call("pubsub_channels", json!({})).await;
