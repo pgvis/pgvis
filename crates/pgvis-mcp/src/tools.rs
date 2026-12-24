@@ -631,8 +631,9 @@ pub async fn handle_tool_call_with_auth(
     }
 }
 
-/// The arguments each table tool reads, as its input schema lists them
-/// (plus `order`/`limit`/`offset`, which bound an update or delete).
+/// The arguments each table tool reads: those in its input schema, plus the
+/// logic filters and `order`/`limit`/`offset`, which select and bound the
+/// rows of an update or delete.
 fn table_tool_arguments(verb: &str) -> &'static [&'static str] {
     match verb {
         "list" => &[
@@ -656,7 +657,9 @@ fn table_tool_arguments(verb: &str) -> &'static [&'static str] {
 /// A key is an argument only if the call then matches an overload: the keys
 /// one overload names must not change how a call to another is read. When the
 /// call also matches an overload without claiming any key, that reading wins,
-/// as it did before such parameters could be passed.
+/// as it did before such parameters could be passed. Overloads that match by
+/// claiming different keys are ambiguous: none is claimed, and the planner
+/// then reports the call as it stands.
 fn claimed_request_keys<'a>(
     overloads: &'a [Routine],
     args: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -664,7 +667,7 @@ fn claimed_request_keys<'a>(
     let Some(args) = args else {
         return Vec::new();
     };
-    overloads
+    let mut readings: Vec<Vec<&str>> = overloads
         .iter()
         .filter_map(|routine| {
             let claimed: Vec<&str> = routine
@@ -685,8 +688,14 @@ fn claimed_request_keys<'a>(
                     .all(|p| !p.required || args.contains_key(&p.name));
             matches.then_some(claimed)
         })
-        .min_by_key(Vec::len)
-        .unwrap_or_default()
+        .collect();
+    let fewest = readings.iter().map(Vec::len).min().unwrap_or(0);
+    readings.retain(|claimed| claimed.len() == fewest);
+    readings.dedup();
+    match readings.len() {
+        1 => readings.remove(0),
+        _ => Vec::new(),
+    }
 }
 
 /// `[{"result": v}]`, the renderer's shape for a scalar function, as `v`.
@@ -1599,6 +1608,60 @@ mod tests {
         let terms = parse_mcp_order(a.as_ref()).unwrap();
         assert_eq!(terms.len(), 1);
         assert_eq!(terms[0].field, "age");
+    }
+
+    #[test]
+    fn request_keys_are_claimed_only_by_an_overload_the_call_matches() {
+        use pgvis_core::cache::{QualifiedIdentifier, RoutineParam};
+        let routine = |params: &[(&str, bool)]| Routine {
+            ident: QualifiedIdentifier::new("public", "f"),
+            description: None,
+            params: params
+                .iter()
+                .map(|(name, required)| RoutineParam {
+                    name: (*name).to_string(),
+                    typ: "integer".to_string(),
+                    required: *required,
+                    is_variadic: false,
+                })
+                .collect(),
+            return_type: "integer".to_string(),
+            return_type_is_set: false,
+            return_type_is_composite: false,
+            volatility: Volatility::Stable,
+            is_variadic: false,
+            isolation_level: None,
+            settings: Vec::new(),
+        };
+        let claimed = |overloads: &[Routine], call: serde_json::Value| {
+            claimed_request_keys(overloads, args(call).as_ref())
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        // A parameter named like a request key is an argument.
+        let one = [routine(&[("count", true), ("limit", false)])];
+        assert_eq!(claimed(&one, json!({ "count": 5 })), ["count"]);
+        assert_eq!(claimed(&one, json!({ "count": 5, "limit": 2 })), ["count", "limit"]);
+        // No overload matches: nothing is claimed, and the planner reports it.
+        assert!(claimed(&one, json!({ "count": 5, "bogus": 1 })).is_empty());
+
+        // Another overload's `limit` does not turn paging into an argument.
+        let two = [routine(&[("a", true)]), routine(&[("b", true), ("limit", true)])];
+        assert!(claimed(&two, json!({ "a": 1, "limit": 10 })).is_empty());
+        assert_eq!(claimed(&two, json!({ "b": 1, "limit": 10 })), ["limit"]);
+        // When the call matches with and without the key, the key keeps its
+        // request meaning.
+        let both = [routine(&[("a", true)]), routine(&[("a", true), ("count", false)])];
+        assert!(claimed(&both, json!({ "a": 1, "count": true })).is_empty());
+
+        // Overloads claiming different keys are ambiguous: neither wins.
+        let tied = [
+            routine(&[("a", true), ("limit", false)]),
+            routine(&[("a", true), ("offset", false)]),
+        ];
+        assert!(claimed(&tied, json!({ "a": 1, "limit": 5, "offset": 2 })).is_empty());
     }
 
     // ---- overloads share one call tool --------------------------------------

@@ -136,8 +136,7 @@ renders SQL and executes it end-to-end, returning real rows just like REST.
 Filter parsing reuses `query_params::parse_filter` (the exact parser REST uses),
 so the operator grammar is shared rather than a hand-rolled subset; `update`
 and `delete` fail closed on missing or malformed filters, and each table tool
-refuses an argument that is not in its own input schema rather than dropping
-it. For `call`, a request key (`select`, `limit`, …) is a function argument
+refuses an argument it does not read rather than dropping it. For `call`, a request key (`select`, `limit`, …) is a function argument
 only when the call then matches an overload that names it as a parameter and
 no overload matches without it. A scalar function answers with the bare value,
 as on REST. `return: "minimal"` answers with `{"affected": n}`, where REST
