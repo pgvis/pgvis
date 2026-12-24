@@ -256,6 +256,7 @@ CREATE TABLE test.domain_rows (
     grid integer[],
     docs jsonb[],
     paths jsonpath[],
+    boxes box[],
     n integer
 );
 INSERT INTO test.domain_rows (label, n) VALUES ('first', 1);

@@ -343,6 +343,21 @@ async fn test_filter_quantified_any_and_all() {
     .await;
     assert_eq!(body, json!([{"id": 1}, {"id": 2}]));
 
+    // A quoted value is one element even when it looks like an array: read as
+    // an array, `"{}"` is empty and `= ALL('{}')` holds for every row.
+    let body = assert_json(
+        get("/api/test/items?name=eq(all).\"{}\"&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([]));
+    let body = assert_json(
+        get("/api/test/items?name=eq(any).\"Widget\"&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 1}]));
+
     // A value without braces is a one-element array.
     let body = assert_json(
         get("/api/test/items?name=eq(any).Widget&select=id").await,

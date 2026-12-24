@@ -440,6 +440,16 @@ async fn test_update_array_and_json_columns_from_json() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body, json!([{ "tags": [], "paths": ["$.\"a\"", "$.\"b\"[0]"] }]));
+    // `box` is the one built-in type whose arrays are delimited by `;`.
+    let resp = patch_prefer(
+        "/api/test/domain_rows?id=eq.1&select=boxes",
+        json!({ "boxes": ["(1,1),(0,0)", "(3,3),(2,2)"] }),
+        "return=representation",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, json!([{ "boxes": ["(1,1),(0,0)", "(3,3),(2,2)"] }]));
     // An array for a json column (not an array column) stays JSON.
     let marker = "update-json-array";
     post_prefer("/api/test/menagerie", json!({"col_text": marker}), "return=minimal").await;

@@ -348,7 +348,9 @@ fn array_values_as_literals(
                 .filter(|t| t.ends_with("[]"));
             let value = match (value, array_type) {
                 (serde_json::Value::Array(items), Some(typ)) => {
-                    pg_array_literal(items, matches!(typ, "json[]" | "jsonb[]")).into()
+                    // `box` is the one built-in type whose arrays use `;`.
+                    let delimiter = if typ == "box[]" { ";" } else { "," };
+                    pg_array_literal(items, matches!(typ, "json[]" | "jsonb[]"), delimiter).into()
                 }
                 _ => value.clone(),
             };
@@ -361,7 +363,7 @@ fn array_values_as_literals(
 /// An array literal for JSON `items`. A nested JSON array is a
 /// further dimension, except in a `json[]`/`jsonb[]` column (`json_elements`),
 /// where every element is one JSON value.
-fn pg_array_literal(items: &[serde_json::Value], json_elements: bool) -> String {
+fn pg_array_literal(items: &[serde_json::Value], json_elements: bool, delimiter: &str) -> String {
     use serde_json::Value;
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let elements: Vec<String> = items
@@ -369,13 +371,13 @@ fn pg_array_literal(items: &[serde_json::Value], json_elements: bool) -> String 
         .map(|item| match item {
             Value::Null => "NULL".to_string(),
             _ if json_elements => quote(&item.to_string()),
-            Value::Array(inner) => pg_array_literal(inner, false),
+            Value::Array(inner) => pg_array_literal(inner, false, delimiter),
             Value::String(s) => quote(s),
             Value::Bool(_) | Value::Number(_) => item.to_string(),
             Value::Object(_) => quote(&item.to_string()),
         })
         .collect();
-    format!("{{{}}}", elements.join(","))
+    format!("{{{}}}", elements.join(delimiter))
 }
 
 // ---------------------------------------------------------------------------

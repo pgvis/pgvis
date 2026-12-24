@@ -101,6 +101,9 @@ pub struct BoundedSessionManager {
     max_sessions: usize,
     idle_timeout: Option<Duration>,
     last_activity: std::sync::Mutex<HashMap<SessionId, Instant>>,
+    /// Held from the capacity check until the session exists, so concurrent
+    /// requests cannot all take the last slot.
+    admission: tokio::sync::Mutex<()>,
 }
 
 impl BoundedSessionManager {
@@ -115,6 +118,7 @@ impl BoundedSessionManager {
             max_sessions,
             idle_timeout,
             last_activity: std::sync::Mutex::new(HashMap::new()),
+            admission: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -160,6 +164,7 @@ impl SessionManager for BoundedSessionManager {
     type Transport = <LocalSessionManager as SessionManager>::Transport;
 
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
+        let _admission = self.admission.lock().await;
         self.sweep_idle().await;
         if self.max_sessions > 0 {
             let active = self.inner.sessions.read().await.len();
@@ -238,6 +243,7 @@ impl SessionManager for BoundedSessionManager {
         &self,
         id: SessionId,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
+        let _admission = self.admission.lock().await;
         self.sweep_idle().await;
         if self.max_sessions > 0 {
             let active = self.inner.sessions.read().await.len();
@@ -429,5 +435,21 @@ mod tests {
         mgr.close_session(&id1).await.unwrap();
         let (_id3, _t3) = mgr.create_session().await.unwrap();
         mgr.close_session(&id2).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_cannot_exceed_max_sessions() {
+        let mgr = Arc::new(BoundedSessionManager::new(3, 60));
+        let attempts = (0..24).map(|_| {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.create_session().await.ok() })
+        });
+        let admitted: Vec<_> = futures::future::join_all(attempts)
+            .await
+            .into_iter()
+            .filter_map(Result::unwrap)
+            .collect();
+        assert_eq!(admitted.len(), 3, "the cap must hold under concurrency");
+        assert_eq!(mgr.inner.sessions.read().await.len(), 3);
     }
 }
