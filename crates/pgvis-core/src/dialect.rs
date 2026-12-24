@@ -206,7 +206,7 @@ pub struct Dialect {
 
     /// Whether filter quantifiers `op(any)` / `op(all)` are supported.
     ///
-    /// - Postgres: true — `= ANY(ARRAY[...])` / `= ALL(ARRAY[...])`
+    /// - Postgres: true — `= ANY($1)` / `= ALL($1)` over one array-literal parameter
     /// - SQLite: false — must be rejected or rewritten to OR/AND fan-out
     pub supports_quantifiers: bool,
 

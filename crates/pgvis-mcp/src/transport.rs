@@ -70,12 +70,16 @@ pub enum BoundedSessionManagerError {
     MaxSessionsReached(usize),
 }
 
+/// How a refused session reads in the transport's error body. The HTTP layer
+/// matches on it to answer `503` instead of the transport's blanket `500`.
+pub const SESSION_LIMIT_MESSAGE: &str = "maximum active MCP sessions";
+
 impl std::fmt::Display for BoundedSessionManagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Inner(e) => write!(f, "{e}"),
             Self::MaxSessionsReached(cap) => {
-                write!(f, "maximum active MCP sessions ({cap}) exceeded")
+                write!(f, "{SESSION_LIMIT_MESSAGE} ({cap}) exceeded")
             }
         }
     }
@@ -265,6 +269,12 @@ impl SessionManager for BoundedSessionManager {
 ///
 /// Typically called from the `pgvis mcp` CLI subcommand.
 ///
+/// Reading stdin parks a blocking thread that outlives this call while the
+/// client keeps the pipe open. A tokio runtime waits for that thread when it
+/// is dropped, so after a signal either exit the process or shut the runtime
+/// down with `Runtime::shutdown_background()`, as the CLI does; under
+/// `#[tokio::main]` the process would otherwise hang until stdin closes.
+///
 /// # Errors
 ///
 /// Returns an error if the MCP initialization handshake fails. Transport-level
@@ -273,36 +283,40 @@ impl SessionManager for BoundedSessionManager {
 pub async fn serve_stdio(server: McpServer) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let transport = rmcp::transport::io::stdio();
 
+    // One signal listener for the whole session: a signal that arrived between
+    // two separate listeners (after `initialize`, before the next one was
+    // registered) would be lost, and the server would keep running.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     // Race the initialize handshake against a shutdown signal. Without this,
     // a SIGINT/SIGTERM arriving before the client sends `initialize` (e.g.
     // because the user pressed Ctrl-C right after launch) would hit the
-    // process's default signal disposition — which kills it abruptly — since
-    // no tokio signal handler is installed until we call shutdown_signal.
+    // process's default signal disposition — which kills it abruptly.
     let service = tokio::select! {
-        served = rmcp::serve_server(server, transport) => served?,
-        reason = shutdown_signal() => {
+        // Polled first, so the signal handlers are installed before any I/O.
+        biased;
+        reason = &mut shutdown => {
             tracing::info!(reason = %reason, "MCP stdio server shut down before initialize");
             return Ok(());
         }
+        served = rmcp::serve_server(server, transport) => served?,
     };
 
-    // Wire a signal listener to the service's cancellation token. When a
-    // signal arrives, the rmcp event loop observes the token, finishes the
-    // current message, then drops out cleanly — at which point `waiting()`
-    // returns Ok(QuitReason::Cancelled).
+    // On a signal, cancel the service: the rmcp event loop finishes the
+    // current message, then `waiting()` returns Ok(QuitReason::Cancelled).
     let cancel = service.cancellation_token();
-    let shutdown_task = tokio::spawn(async move {
-        let reason = shutdown_signal().await;
-        tracing::info!(reason = %reason, "shutting down MCP stdio server");
-        cancel.cancel();
-    });
-
-    let quit_reason = service.waiting().await?;
+    let waiting = service.waiting();
+    tokio::pin!(waiting);
+    let quit_reason = tokio::select! {
+        quit = &mut waiting => quit?,
+        reason = &mut shutdown => {
+            tracing::info!(reason = %reason, "shutting down MCP stdio server");
+            cancel.cancel();
+            waiting.await?
+        }
+    };
     tracing::info!(?quit_reason, "MCP stdio server stopped");
-
-    // The signal task may still be parked on an as-yet-unfired signal; abort
-    // it so the runtime can drop cleanly.
-    shutdown_task.abort();
 
     Ok(())
 }

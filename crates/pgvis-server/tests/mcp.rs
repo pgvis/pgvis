@@ -69,6 +69,143 @@ async fn unfiltered_or_malformed_delete_is_refused_and_deletes_nothing() {
     assert!(!call(&c, &delete, json!({ "filters": { "id": "eq.-1" } })).await);
 }
 
+/// Run a tool and return whether it failed and its parsed JSON content.
+async fn call_json(
+    c: &pgvis_lib::Components,
+    name: &str,
+    arguments: serde_json::Value,
+) -> (bool, serde_json::Value) {
+    let call = McpToolCall {
+        name: name.to_string(),
+        arguments,
+    };
+    let result = handle_tool_call(&call, &c.cache.load(), &c.dialect, &c.config, &*c.backend).await;
+    let pgvis_lib::pgvis_mcp::McpContent::Text { text } = &result.content[0];
+    (result.is_error, serde_json::from_str(text).unwrap())
+}
+
+#[tokio::test]
+async fn scalar_functions_answer_with_the_bare_value_like_rest() {
+    let c = components().await;
+    let add = tool_name(&c, "call_add");
+    assert_eq!(
+        call_json(&c, &add, json!({ "a": 2, "b": 3 })).await,
+        (false, json!(5))
+    );
+    // `count` has no rows to count there; the value is still bare.
+    assert_eq!(
+        call_json(&c, &add, json!({ "a": 2, "b": 3, "count": true })).await,
+        (false, json!(5))
+    );
+    // A set-returning function still answers with rows.
+    let (is_error, rows) = call_json(&c, &tool_name(&c, "call_get_items"), json!({})).await;
+    assert!(!is_error && rows.as_array().is_some_and(|r| r.len() > 1));
+}
+
+#[tokio::test]
+async fn function_parameters_named_like_request_keys_are_arguments() {
+    let c = components().await;
+    let reserved = tool_name(&c, "call_reserved_args");
+    assert_eq!(
+        call_json(&c, &reserved, json!({ "count": 5 })).await,
+        (false, json!(5))
+    );
+    assert_eq!(
+        call_json(&c, &reserved, json!({ "count": 5, "limit": 2 })).await,
+        (false, json!(7))
+    );
+
+    // Only one overload has a `limit` parameter. For the other, `limit` is
+    // still paging: one overload's names must not change how another is read.
+    let overloaded = tool_name(&c, "call_limit_overload");
+    assert_eq!(
+        call_json(&c, &overloaded, json!({ "a": 9, "limit": 1, "select": "id" })).await,
+        (false, json!([{ "id": 9 }]))
+    );
+    assert_eq!(
+        call_json(&c, &overloaded, json!({ "b": 3, "limit": 4 })).await,
+        (false, json!(12))
+    );
+}
+
+#[tokio::test]
+async fn return_minimal_answers_with_the_affected_count_only() {
+    let c = components().await;
+    let (is_error, body) = call_json(
+        &c,
+        &tool_name(&c, "update_items"),
+        json!({ "values": { "in_stock": true }, "filters": { "id": "eq.1" }, "return": "minimal" }),
+    )
+    .await;
+    assert_eq!((is_error, body), (false, json!({ "affected": 1 })));
+}
+
+#[tokio::test]
+async fn unknown_or_missing_write_arguments_are_refused_and_change_nothing() {
+    let c = components().await;
+    let update = tool_name(&c, "update_items");
+    let before = item_count().await;
+
+    // A misspelled `and` would otherwise be dropped, widening the update from
+    // one row to every row matching `filters`.
+    let (is_error, body) = call_json(
+        &c,
+        &update,
+        json!({ "values": { "category": "widened" }, "filters": { "id": "gt.0" }, "annd": "(id.eq.1)" }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["code"], "PGRST100");
+
+    // No `values`: a clean body error, not a SQL syntax error.
+    let (is_error, body) = call_json(&c, &update, json!({ "filters": { "id": "eq.1" } })).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["code"], "PGRST102");
+
+    let (is_error, body) =
+        call_json(&c, &tool_name(&c, "list_items"), json!({ "selct": "id" })).await;
+    assert!(is_error, "{body}");
+
+    // Another tool's argument is unknown here too. `values` on a create used
+    // to pass, leaving an INSERT with no rows: a row of defaults.
+    let create = tool_name(&c, "create_items");
+    for (tool, args) in [
+        (&create, json!({ "values": { "name": "x", "price": 1 } })),
+        (&create, json!({ "rows": { "name": "x", "price": 1 }, "filters": { "id": "eq.1" } })),
+        (&create, json!({})),
+        (&tool_name(&c, "create_empty_table"), json!({})),
+        (&tool_name(&c, "list_items"), json!({ "rows": { "name": "x" } })),
+        (&tool_name(&c, "delete_items"), json!({ "filters": { "id": "eq.-1" }, "values": {} })),
+    ] {
+        let (is_error, body) = call_json(&c, tool, args.clone()).await;
+        assert!(is_error, "{tool} {args}: {body}");
+        let code = body["error"]["code"].as_str().unwrap();
+        assert!(code == "PGRST100" || code == "PGRST102", "{tool} {args}: {body}");
+    }
+
+    let (_, widened) = call_json(
+        &c,
+        &tool_name(&c, "list_items"),
+        json!({ "filters": { "category": "eq.widened" } }),
+    )
+    .await;
+    assert_eq!(widened, json!([]));
+    assert_eq!(item_count().await, before);
+}
+
+#[tokio::test]
+async fn array_parameters_are_described_as_array_literals() {
+    let c = components().await;
+    let tools = build_mcp_tools(&c.cache.load(), &c.config);
+    let variadic = tools
+        .iter()
+        .find(|t| t.name.ends_with("call_sum_variadic"))
+        .unwrap();
+    let nums = &variadic.input_schema["properties"]["nums"];
+    assert_eq!(nums["type"], "string");
+    assert!(nums["description"].as_str().unwrap().contains("array literal"));
+}
+
 #[tokio::test]
 async fn mcp_metadata_is_not_an_authentication_bypass() {
     let dsn = test_dsn();

@@ -62,7 +62,7 @@ pub mod types;
 // Primary embeddable APIs
 pub use server::McpServer;
 pub use transport::{
-    BoundedSessionManager, serve_stdio, streamable_http_service,
+    BoundedSessionManager, SESSION_LIMIT_MESSAGE, serve_stdio, streamable_http_service,
     streamable_http_service_with_config,
 };
 

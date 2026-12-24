@@ -330,6 +330,57 @@ async fn test_filter_is_not_null() {
 }
 
 // ============================================================================
+// Quantified filters: op(any) / op(all)
+// ============================================================================
+
+#[tokio::test]
+async fn test_filter_quantified_any_and_all() {
+    // A non-text column: the array operand takes the column's type.
+    let body = assert_json(
+        get("/api/test/items?id=eq(any).{1,2}&select=id&order=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 1}, {"id": 2}]));
+
+    // A value without braces is a one-element array.
+    let body = assert_json(
+        get("/api/test/items?name=eq(any).Widget&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 1}]));
+    let body = assert_json(
+        get("/api/test/items?id=eq(any).2&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 2}]));
+
+    let body = assert_json(
+        get("/api/test/items?price=gt(all).{100,900}&select=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"id": 8}]));
+
+    // LIKE patterns use `*`, as they do without a quantifier.
+    let body = assert_json(
+        get("/api/test/items?name=like(any).{Wid*,*Duck}&select=name&order=id").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([{"name": "Widget"}, {"name": "Rubber Duck"}]));
+
+    let body = assert_json(
+        get("/api/test/items?name=not.ilike(any).{*e*,*o*,*i*}&select=name").await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body, json!([]));
+}
+
+// ============================================================================
 // IN filter
 // ============================================================================
 

@@ -265,7 +265,41 @@ pub async fn handle_tool_call_with_auth(
     }
 
     // 3. Build ApiRequest from tool arguments
-    let args = call.arguments.as_object();
+    let all_args = call.arguments.as_object();
+
+    // A function parameter that shares a request key's name (`count`, `limit`)
+    // is a function argument, as on REST where it travels in the body.
+    let fn_params: Vec<&str> = if verb == "call" {
+        let overloads = cache
+            .routines
+            .get(&QualifiedIdentifier::new(schema, target))
+            .map_or(&[][..], Vec::as_slice);
+        claimed_request_keys(overloads, all_args)
+    } else {
+        Vec::new()
+    };
+    let request_args: Option<serde_json::Map<String, serde_json::Value>> = all_args.map(|a| {
+        a.iter()
+            .filter(|(k, _)| !fn_params.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    let args = request_args.as_ref();
+
+    // A misspelled key (`filter`, `annd`) must not be dropped: on a write that
+    // would silently widen the rows it touches.
+    if verb != "call" {
+        let known = table_tool_arguments(verb);
+        let unknown = args.and_then(|a| a.keys().find(|k| !known.contains(&k.as_str())));
+        if let Some(key) = unknown {
+            return McpToolResult::error_structured(
+                pgvis_core::error::ErrorCode::InvalidFilter.as_str(),
+                format!("unknown argument `{key}` for {verb}_{target}"),
+                None,
+                Some("See the tool's input schema for the accepted arguments.".to_string()),
+            );
+        }
+    }
 
     let select = match args
         .and_then(|a| a.get("select"))
@@ -321,9 +355,9 @@ pub async fn handle_tool_call_with_auth(
             // otherwise a caller sending e.g. `{"count": true}` would have
             // `count` forwarded as a bogus function argument.
             let mut body_map = serde_json::Map::new();
-            if let Some(a) = args {
+            if let Some(a) = all_args {
                 for (k, v) in a {
-                    if !RPC_RESERVED_KEYS.contains(&k.as_str()) {
+                    if !RPC_RESERVED_KEYS.contains(&k.as_str()) || fn_params.contains(&k.as_str()) {
                         body_map.insert(k.clone(), v.clone());
                     }
                 }
@@ -336,6 +370,21 @@ pub async fn handle_tool_call_with_auth(
         }
         _ => None,
     };
+
+    // Without a body an INSERT is `DEFAULT VALUES` and an UPDATE has no SET.
+    let required = match verb {
+        "create" => Some("`rows` is required: a row object, or an array of them"),
+        "update" => Some("`values` is required: an object of column → new value"),
+        _ => None,
+    };
+    if let (Some(message), None) = (required, &body) {
+        return McpToolResult::error_structured(
+            pgvis_core::error::ErrorCode::InvalidBody.as_str(),
+            message,
+            None,
+            None,
+        );
+    }
 
     let on_conflict = args
         .and_then(|a| a.get("on_conflict"))
@@ -403,6 +452,7 @@ pub async fn handle_tool_call_with_auth(
     // Parse preferences (MCP-18 + MCP-20). return/resolution prefs only apply to
     // table mutations, so gate on that (not on RPC volatility).
     let preferences = parse_mcp_preferences(args, is_table_mutation);
+    let return_minimal = preferences.return_repr == Some(PreferReturn::Minimal);
 
     // A malformed order is a hard parse error (PGRST100), matching REST, rather
     // than silently defaulting an unknown direction to asc.
@@ -547,7 +597,22 @@ pub async fn handle_tool_call_with_auth(
                 .and_then(json_as_bool)
                 .unwrap_or(false);
 
-            if count_requested {
+            // A scalar function answers with the bare value, as on REST.
+            let mut result = result;
+            let scalar = matches!(&plan, ActionPlan::Call(c) if c.is_singular
+                && !c.function_info.returns_set
+                && !c.function_info.returns_table);
+            if scalar {
+                result.body = unwrap_scalar_result(std::mem::take(&mut result.body));
+            }
+
+            if return_minimal {
+                let affected = result
+                    .body
+                    .as_array()
+                    .map_or(0, Vec::len);
+                McpToolResult::success(serde_json::json!({ "affected": affected }))
+            } else if count_requested && !scalar {
                 let response = serde_json::json!({
                     "rows": result.body,
                     "total": result.total_count,
@@ -563,6 +628,88 @@ pub async fn handle_tool_call_with_auth(
             }
         }
         Err(err) => McpToolResult::from_core_error_with_verbosity(&err, config.verbose_errors),
+    }
+}
+
+/// The arguments each table tool reads: those in its input schema, plus the
+/// logic filters and `order`/`limit`/`offset`, which select and bound the
+/// rows of an update or delete.
+fn table_tool_arguments(verb: &str) -> &'static [&'static str] {
+    match verb {
+        "list" => &[
+            "select", "filters", "order", "limit", "offset", "count", "and", "or", "not.and",
+            "not.or",
+        ],
+        "create" => &["rows", "select", "on_conflict", "return", "resolution"],
+        "update" => &[
+            "values", "filters", "select", "return", "and", "or", "not.and", "not.or", "order",
+            "limit", "offset",
+        ],
+        _ => &[
+            "filters", "select", "return", "and", "or", "not.and", "not.or", "order", "limit",
+            "offset",
+        ],
+    }
+}
+
+/// The request keys in `args` that are arguments of the function called.
+///
+/// A key is an argument only if the call then matches an overload: the keys
+/// one overload names must not change how a call to another is read. When the
+/// call also matches an overload without claiming any key, that reading wins,
+/// as it did before such parameters could be passed. Overloads that match by
+/// claiming different keys are ambiguous: none is claimed, and the planner
+/// then reports the call as it stands.
+fn claimed_request_keys<'a>(
+    overloads: &'a [Routine],
+    args: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<&'a str> {
+    let Some(args) = args else {
+        return Vec::new();
+    };
+    let mut readings: Vec<Vec<&str>> = overloads
+        .iter()
+        .filter_map(|routine| {
+            let claimed: Vec<&str> = routine
+                .params
+                .iter()
+                .map(|p| p.name.as_str())
+                .filter(|name| RPC_RESERVED_KEYS.contains(name) && args.contains_key(*name))
+                .collect();
+            let is_argument =
+                |key: &str| !RPC_RESERVED_KEYS.contains(&key) || claimed.contains(&key);
+            let matches = args
+                .keys()
+                .filter(|key| is_argument(key))
+                .all(|key| routine.params.iter().any(|p| p.name == *key))
+                && routine
+                    .params
+                    .iter()
+                    .all(|p| !p.required || args.contains_key(&p.name));
+            matches.then_some(claimed)
+        })
+        .collect();
+    let fewest = readings.iter().map(Vec::len).min().unwrap_or(0);
+    readings.retain(|claimed| claimed.len() == fewest);
+    readings.dedup();
+    match readings.len() {
+        1 => readings.remove(0),
+        _ => Vec::new(),
+    }
+}
+
+/// `[{"result": v}]`, the renderer's shape for a scalar function, as `v`.
+fn unwrap_scalar_result(body: serde_json::Value) -> serde_json::Value {
+    match body {
+        serde_json::Value::Array(mut rows)
+            if rows.len() == 1
+                && rows[0]
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("result")) =>
+        {
+            rows[0]["result"].take()
+        }
+        other => other,
     }
 }
 
@@ -775,7 +922,7 @@ fn make_create_tool(routing: &RoutingConfig, schema: &str, table: &Table) -> Mcp
                 "return": {
                     "type": "string",
                     "enum": ["representation", "minimal"],
-                    "description": "Whether to return the affected rows (representation) or nothing (minimal)"
+                    "description": "Return the affected rows (representation) or only their count (minimal)"
                 },
                 "resolution": {
                     "type": "string",
@@ -819,7 +966,7 @@ fn make_update_tool(routing: &RoutingConfig, schema: &str, table: &Table) -> Mcp
                 "return": {
                     "type": "string",
                     "enum": ["representation", "minimal"],
-                    "description": "Whether to return the affected rows (representation) or nothing (minimal)"
+                    "description": "Return the affected rows (representation) or only their count (minimal)"
                 },
             },
             "required": ["values", "filters"],
@@ -853,7 +1000,7 @@ fn make_delete_tool(routing: &RoutingConfig, schema: &str, table: &Table) -> Mcp
                 "return": {
                     "type": "string",
                     "enum": ["representation", "minimal"],
-                    "description": "Whether to return the affected rows (representation) or nothing (minimal)"
+                    "description": "Return the affected rows (representation) or only their count (minimal)"
                 },
             },
             "required": ["filters"],
@@ -906,13 +1053,21 @@ fn make_call_tool(
         if properties.contains_key(&param.name) {
             continue;
         }
-        properties.insert(
-            param.name.clone(),
-            serde_json::json!({
-                "type": pg_type_to_json_type(&param.typ),
-                "description": format!("Parameter: {} ({})", param.name, param.typ),
-            }),
-        );
+        let mut property = serde_json::json!({
+            "description": format!("Parameter: {} ({})", param.name, param.typ),
+        });
+        // json/jsonb take any JSON value, so they get no `type`.
+        if let Some(json_type) = pg_type_to_json_type(&param.typ) {
+            property["type"] = json_type.into();
+        }
+        if param.typ.ends_with("[]") {
+            property["description"] = format!(
+                "Parameter: {} ({}), as a PostgreSQL array literal like '{{1,2,3}}'",
+                param.name, param.typ
+            )
+            .into();
+        }
+        properties.insert(param.name.clone(), property);
         let required_by_all = routines
             .iter()
             .all(|r| r.params.iter().any(|p| p.name == param.name && p.required));
@@ -1125,14 +1280,14 @@ fn json_as_bool(v: &serde_json::Value) -> Option<bool> {
 }
 
 /// Map PostgreSQL type names to JSON Schema types (best effort).
-fn pg_type_to_json_type(pg_type: &str) -> &'static str {
-    match pg_type {
+fn pg_type_to_json_type(pg_type: &str) -> Option<&'static str> {
+    Some(match pg_type {
         "integer" | "int4" | "int8" | "bigint" | "smallint" | "int2" => "integer",
         "real" | "float4" | "float8" | "double precision" | "numeric" | "decimal" => "number",
         "boolean" | "bool" => "boolean",
-        "json" | "jsonb" => "object",
+        "json" | "jsonb" => return None,
         _ => "string",
-    }
+    })
 }
 
 /// Parse a select string using the full PostgREST select DSL parser.
@@ -1421,6 +1576,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn json_parameters_take_any_json_value() {
+        // "object" would make a validating client reject a JSON array or scalar.
+        assert_eq!(pg_type_to_json_type("jsonb"), None);
+        assert_eq!(pg_type_to_json_type("json"), None);
+        assert_eq!(pg_type_to_json_type("int4"), Some("integer"));
+    }
+
+    #[test]
+    fn scalar_result_wrapper_is_unwrapped_only_when_it_is_one() {
+        assert_eq!(unwrap_scalar_result(json!([{ "result": 5 }])), json!(5));
+        assert_eq!(unwrap_scalar_result(json!([{ "result": null }])), json!(null));
+        let rows = json!([{ "result": 1 }, { "result": 2 }]);
+        assert_eq!(unwrap_scalar_result(rows.clone()), rows);
+        let row = json!([{ "result": 1, "other": 2 }]);
+        assert_eq!(unwrap_scalar_result(row.clone()), row);
+    }
+
     // ---- order parsing reuse ------------------------------------------------
 
     #[test]
@@ -1435,6 +1608,60 @@ mod tests {
         let terms = parse_mcp_order(a.as_ref()).unwrap();
         assert_eq!(terms.len(), 1);
         assert_eq!(terms[0].field, "age");
+    }
+
+    #[test]
+    fn request_keys_are_claimed_only_by_an_overload_the_call_matches() {
+        use pgvis_core::cache::{QualifiedIdentifier, RoutineParam};
+        let routine = |params: &[(&str, bool)]| Routine {
+            ident: QualifiedIdentifier::new("public", "f"),
+            description: None,
+            params: params
+                .iter()
+                .map(|(name, required)| RoutineParam {
+                    name: (*name).to_string(),
+                    typ: "integer".to_string(),
+                    required: *required,
+                    is_variadic: false,
+                })
+                .collect(),
+            return_type: "integer".to_string(),
+            return_type_is_set: false,
+            return_type_is_composite: false,
+            volatility: Volatility::Stable,
+            is_variadic: false,
+            isolation_level: None,
+            settings: Vec::new(),
+        };
+        let claimed = |overloads: &[Routine], call: serde_json::Value| {
+            claimed_request_keys(overloads, args(call).as_ref())
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        // A parameter named like a request key is an argument.
+        let one = [routine(&[("count", true), ("limit", false)])];
+        assert_eq!(claimed(&one, json!({ "count": 5 })), ["count"]);
+        assert_eq!(claimed(&one, json!({ "count": 5, "limit": 2 })), ["count", "limit"]);
+        // No overload matches: nothing is claimed, and the planner reports it.
+        assert!(claimed(&one, json!({ "count": 5, "bogus": 1 })).is_empty());
+
+        // Another overload's `limit` does not turn paging into an argument.
+        let two = [routine(&[("a", true)]), routine(&[("b", true), ("limit", true)])];
+        assert!(claimed(&two, json!({ "a": 1, "limit": 10 })).is_empty());
+        assert_eq!(claimed(&two, json!({ "b": 1, "limit": 10 })), ["limit"]);
+        // When the call matches with and without the key, the key keeps its
+        // request meaning.
+        let both = [routine(&[("a", true)]), routine(&[("a", true), ("count", false)])];
+        assert!(claimed(&both, json!({ "a": 1, "count": true })).is_empty());
+
+        // Overloads claiming different keys are ambiguous: neither wins.
+        let tied = [
+            routine(&[("a", true), ("limit", false)]),
+            routine(&[("a", true), ("offset", false)]),
+        ];
+        assert!(claimed(&tied, json!({ "a": 1, "limit": 5, "offset": 2 })).is_empty());
     }
 
     // ---- overloads share one call tool --------------------------------------

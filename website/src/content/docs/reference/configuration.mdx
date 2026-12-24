@@ -278,7 +278,7 @@ cache_lists = false
 #### How JWT auth works
 
 1. Client sends `Authorization: Bearer <token>` header
-2. pgvis verifies the token against `jwt_secret` using `jwt_algo`. The signature is always checked; `exp` and `nbf` are checked when present; `aud` is checked when `jwt_aud` is set
+2. pgvis verifies the token against `jwt_secret` using `jwt_algo`. The signature is always checked; `exp` and `nbf` are checked when present, with 60 seconds of leeway for clock skew; `aud` is checked when `jwt_aud` is set
 3. The role from the token's `role_claim_key` claim becomes the transaction's role (`set_config('role', …, true)`). A token without that claim falls back to `anon_role`; if no `anon_role` is configured it is rejected with **401** — it never runs as the DSN's own role
 4. All JWT claims are available as one JSON value in `current_setting('request.jwt.claims', true)` in SQL. (The older per-claim `request.jwt.claim.<key>` settings are **not** set — read claims from the JSON, e.g. `current_setting('request.jwt.claims', true)::json->>'sub'`.)
 5. This integrates with PostgreSQL Row-Level Security (RLS)
@@ -554,7 +554,7 @@ Invalidation is local to the pgvis process that observes the write. Direct SQL w
 |-------|------|---------|-------------|
 | `mcp.allowed_hosts` | `string[]` | `["localhost", "127.0.0.1", "::1"]` | Allowed `Host` header values on `/mcp` (DNS-rebinding protection). Set to your public hostnames when deploying behind a proxy. |
 | `mcp.allowed_origins` | `string[]` | `[]` | Allowed browser `Origin` headers on `/mcp`. Strict Origin validation is always enabled: requests carrying an unlisted `Origin` are rejected with `403`, while non-browser clients without `Origin` are allowed. |
-| `mcp.max_sessions` | `usize` | `256` | Maximum concurrent active Streamable HTTP MCP sessions (`0` = unlimited). |
+| `mcp.max_sessions` | `usize` | `256` | Maximum concurrent active Streamable HTTP MCP sessions (`0` = unlimited). Past it, a new `initialize` is answered `503` with `Retry-After`. |
 | `mcp.session_idle_timeout_secs` | `u64` | `120` | Idle duration before abandoned MCP sessions are automatically closed and evicted. |
 
 ### Database Connection and TLS (Postgres)

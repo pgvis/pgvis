@@ -119,9 +119,9 @@ pub enum Operator {
 /// Gated on `dialect.supports_quantifiers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quantifier {
-    /// `= ANY(ARRAY[...])` — true if any element matches.
+    /// `= ANY('{...}')` — true if any element matches.
     Any,
-    /// `= ALL(ARRAY[...])` — true if all elements match.
+    /// `= ALL('{...}')` — true if all elements match.
     All,
 }
 

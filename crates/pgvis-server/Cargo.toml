@@ -40,6 +40,7 @@ tokio-postgres.workspace = true
 pgvis-lib = { path = "../pgvis-lib" }
 axum.workspace = true
 jsonwebtoken.workspace = true
+rmcp.workspace = true
 
 [features]
 default = ["mcp"]

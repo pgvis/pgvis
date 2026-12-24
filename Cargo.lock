@@ -1696,6 +1696,7 @@ dependencies = [
  "pgvis-core",
  "pgvis-lib",
  "reqwest",
+ "rmcp",
  "serde",
  "serde_ignored",
  "serde_json",

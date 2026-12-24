@@ -192,8 +192,7 @@ impl ServerHandler for McpServer {
                                     "description": "The channel name to publish to (e.g. 'orders.new', 'chat.room1')"
                                 },
                                 "payload": {
-                                    "type": "string",
-                                    "description": "The message payload (UTF-8, max ~7500 bytes). Can be JSON or plain text."
+                                    "description": "The message payload (UTF-8, max ~7500 bytes): a string, or a JSON value that is published as its JSON text."
                                 }
                             },
                             "required": ["channel", "payload"]
@@ -359,24 +358,29 @@ impl ServerHandler for McpServer {
                         ));
                     }
 
-                    let columns: Vec<serde_json::Value> = cache
+                    let Some(found) = cache
                         .tables
                         .values()
                         .find(|t| t.schema() == schema && t.name() == table)
-                        .map(|t| {
-                            t.columns
-                                .values()
-                                .map(|c| {
-                                    serde_json::json!({
-                                        "name": c.name,
-                                        "type": c.typ,
-                                        "nullable": c.nullable,
-                                        "has_default": c.default.is_some(),
-                                    })
-                                })
-                                .collect()
+                    else {
+                        return Err(rmcp::ErrorData::new(
+                            rmcp::model::ErrorCode::INVALID_PARAMS,
+                            format!("Table '{schema}.{table}' is not exposed"),
+                            None,
+                        ));
+                    };
+                    let columns: Vec<serde_json::Value> = found
+                        .columns
+                        .values()
+                        .map(|c| {
+                            serde_json::json!({
+                                "name": c.name,
+                                "type": c.typ,
+                                "nullable": c.nullable,
+                                "has_default": c.default.is_some(),
+                            })
                         })
-                        .unwrap_or_default();
+                        .collect();
 
                     serde_json::to_string_pretty(&columns).unwrap_or_default()
                 }
@@ -440,16 +444,23 @@ impl McpServer {
                     .and_then(|a| a.get("channel"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let payload = args
-                    .and_then(|a| a.get("payload"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-
                 if channel.is_empty() {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(
                         "Missing required parameter: channel",
                     )]));
                 }
+                // Agents often pass the payload as a JSON object, not a string;
+                // publish its JSON text instead of an empty message.
+                let payload = match args.and_then(|a| a.get("payload")) {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Null) | None => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            "Missing required parameter: payload",
+                        )]));
+                    }
+                    Some(other) => other.to_string(),
+                };
+                let payload = payload.as_str();
 
                 // Validates, runs the authorize function, and NOTIFYs as the
                 // MCP caller's verified role/claims — the same path as REST publish.

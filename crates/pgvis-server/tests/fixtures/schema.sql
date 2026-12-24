@@ -247,6 +247,37 @@ RETURNS text
 LANGUAGE sql STABLE
 AS $$ SELECT label || (SELECT sum(n) FROM unnest(nums) AS n) $$;
 
+-- A NOT NULL domain column the request body leaves out (tests/mutate.rs).
+CREATE DOMAIN test.required_text AS text NOT NULL;
+CREATE TABLE test.domain_rows (
+    id serial PRIMARY KEY,
+    label test.required_text DEFAULT 'unset',
+    tags text[],
+    grid integer[],
+    docs jsonb[],
+    paths jsonpath[],
+    n integer
+);
+INSERT INTO test.domain_rows (label, n) VALUES ('first', 1);
+
+-- Overloads where only one names a parameter like an MCP request key: the
+-- other must keep reading `limit` as paging (tests/mcp.rs).
+CREATE FUNCTION test.limit_overload(a integer)
+RETURNS SETOF test.items
+LANGUAGE sql STABLE
+AS $$ SELECT * FROM test.items WHERE id >= a ORDER BY id $$;
+
+CREATE FUNCTION test.limit_overload(b integer, "limit" integer)
+RETURNS integer
+LANGUAGE sql IMMUTABLE
+AS $$ SELECT b * "limit" $$;
+
+-- Parameters named like MCP request keys (tests/mcp.rs).
+CREATE FUNCTION test.reserved_args("count" integer, "limit" integer DEFAULT 0)
+RETURNS integer
+LANGUAGE sql IMMUTABLE
+AS $$ SELECT "count" + "limit" $$;
+
 -- ============================================================================
 -- Pub/sub authorization (tests/pubsub.rs)
 -- ============================================================================
@@ -300,6 +331,36 @@ END;
 $$;
 REVOKE EXECUTE ON FUNCTION test_pubsub.authorize(text, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION test_pubsub.authorize(text, text) TO pgvis_test_anon, pgvis_test_user;
+
+-- ============================================================================
+-- MCP over HTTP (tests/mcp_http.rs): role switching and row-level security
+-- ============================================================================
+
+DROP SCHEMA IF EXISTS test_mcp CASCADE;
+CREATE SCHEMA test_mcp;
+GRANT USAGE ON SCHEMA test_mcp TO pgvis_test_anon, pgvis_test_user;
+
+-- Rows belong to the JWT `sub` that wrote them; anon has no access at all.
+CREATE TABLE test_mcp.notes (
+    id serial PRIMARY KEY,
+    owner text NOT NULL DEFAULT nullif(current_setting('request.jwt.claims', true), '')::json->>'sub',
+    body text NOT NULL
+);
+ALTER TABLE test_mcp.notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY notes_owner ON test_mcp.notes TO pgvis_test_user
+    USING (owner = nullif(current_setting('request.jwt.claims', true), '')::json->>'sub')
+    WITH CHECK (owner = nullif(current_setting('request.jwt.claims', true), '')::json->>'sub');
+GRANT SELECT, INSERT, UPDATE, DELETE ON test_mcp.notes TO pgvis_test_user;
+GRANT USAGE ON SEQUENCE test_mcp.notes_id_seq TO pgvis_test_user;
+INSERT INTO test_mcp.notes (owner, body) VALUES ('alice', 'alice 1'), ('alice', 'alice 2'), ('bob', 'bob 1');
+
+CREATE FUNCTION test_mcp.whoami()
+RETURNS json
+LANGUAGE sql STABLE
+AS $$ SELECT json_build_object(
+    'role', current_user,
+    'sub', nullif(current_setting('request.jwt.claims', true), '')::json->>'sub',
+    'recovery', pg_is_in_recovery()) $$;
 
 -- ============================================================================
 -- PostgreSQL 18+ catalog features (tests/pg18.rs). Skipped on older servers.
